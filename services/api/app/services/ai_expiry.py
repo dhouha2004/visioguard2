@@ -48,6 +48,14 @@ EXPIRY_REALTIME_QUICK_TARGET_DIMENSION = 448
 EXPIRY_REALTIME_IMAGE_TARGET_DIMENSION = 640
 EXPIRY_IMAGE_TARGET_DIMENSION = 960
 EXPIRY_INVERTED_PASS_BRIGHTNESS_THRESHOLD = 145.0
+EXPIRY_ZOOM_CROP_RATIO = 0.68
+EXPIRY_ZOOM_CROP_POSITIONS: tuple[tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (1.0, 0.0),
+    (0.0, 1.0),
+    (1.0, 1.0),
+    (0.5, 0.5),
+)
 DATE_CONTEXT_WINDOW_CHARS = 32
 DATE_LABEL_LOOKBACK_CHARS = 20
 EXPIRY_CONTEXT_PRIORITY_BONUS = 3
@@ -108,12 +116,6 @@ MONTH_MAP = {
     "dec": 12,
 }
 
-RETRY_HINTS = {
-    "fr": "Rapprochez-vous et assurez-vous d'un bon eclairage.",
-    "en": "Move closer and ensure good lighting.",
-    "ar": "اقترب اكثر وتاكد من وجود اضاءة جيدة.",
-}
-
 NON_EXPIRY_CONTEXT_PATTERN = (
     r"(?:df|d\.?f\.?|mfg|mfd|mf|manufact(?:uring|ured)?|prod(?:uced|uction)?|packed|pack(?:ed|ing)?"
     r"|pkg|lot|batch|lote|bn|fab(?:riqu[ée]?|rication)?|date\s+de\s+fabrication"
@@ -136,6 +138,7 @@ class ExpiryDetectionProfile:
     include_original_pass: bool
     include_inverted_pass: bool
     include_gemini_fallback: bool
+    include_zoom_crop_pass: bool
 
 
 REALTIME_EXPIRY_PROFILE = ExpiryDetectionProfile(
@@ -145,6 +148,7 @@ REALTIME_EXPIRY_PROFILE = ExpiryDetectionProfile(
     include_original_pass=False,
     include_inverted_pass=False,
     include_gemini_fallback=False,
+    include_zoom_crop_pass=False,
 )
 
 BALANCED_EXPIRY_PROFILE = ExpiryDetectionProfile(
@@ -154,6 +158,7 @@ BALANCED_EXPIRY_PROFILE = ExpiryDetectionProfile(
     include_original_pass=True,
     include_inverted_pass=True,
     include_gemini_fallback=True,
+    include_zoom_crop_pass=True,
 )
 
 
@@ -288,7 +293,7 @@ def build_unknown_expiry_result(
         "days_remaining": None,
         "remaining_time_text": None,
         "confidence": 0.0,
-        "retry_hint": RETRY_HINTS.get(normalized_language, RETRY_HINTS["en"]),
+        "retry_hint": None,
         "language": normalized_language,
         "source": source,
         "risk_level": "UNKNOWN",
@@ -479,6 +484,35 @@ def _prepare_base_image(
     resized_width = max(1, int(width * scale))
     resized_height = max(1, int(height * scale))
     return prepared.resize((resized_width, resized_height), _LANCZOS_RESAMPLE)
+
+
+def _build_zoom_crop_variants(
+    image: Image.Image,
+    target_dimension: int = EXPIRY_IMAGE_TARGET_DIMENSION,
+) -> list[Image.Image]:
+    prepared = image.convert("RGB") if image.mode != "RGB" else image.copy()
+    width, height = prepared.size
+    crop_width = max(1, int(width * EXPIRY_ZOOM_CROP_RATIO))
+    crop_height = max(1, int(height * EXPIRY_ZOOM_CROP_RATIO))
+    if crop_width >= width and crop_height >= height:
+        return []
+
+    variants: list[Image.Image] = []
+    seen_boxes: set[tuple[int, int, int, int]] = set()
+    max_left = max(width - crop_width, 0)
+    max_top = max(height - crop_height, 0)
+
+    for anchor_x, anchor_y in EXPIRY_ZOOM_CROP_POSITIONS:
+        left = int(round(max_left * anchor_x))
+        top = int(round(max_top * anchor_y))
+        box = (left, top, left + crop_width, top + crop_height)
+        if box in seen_boxes:
+            continue
+        seen_boxes.add(box)
+        crop = prepared.crop(box)
+        variants.append(_preprocess_image(crop, target_dimension))
+
+    return variants
 
 
 def _tesseract_available() -> bool:
@@ -888,9 +922,6 @@ def _build_expiry_result_payload(
     current_date = date.today()
     days_remaining = (best_date - current_date).days
     status = _status_from_days_remaining(days_remaining)
-    retry_hint = None
-    if confidence < 0.6:
-        retry_hint = RETRY_HINTS.get(normalized_language, RETRY_HINTS["en"])
 
     return {
         "dates": detected_dates,
@@ -902,7 +933,7 @@ def _build_expiry_result_payload(
             normalized_language, days_remaining
         ),
         "confidence": round(confidence, 3),
-        "retry_hint": retry_hint,
+        "retry_hint": None,
         "language": normalized_language,
         "source": source,
         "risk_level": _risk_level_from_status(status),
@@ -975,12 +1006,12 @@ def _build_spoken_message(language: str, expiry_date: date | None, days_remainin
         )
 
     if status == "expired":
-        return "This product is expired, do not use it."
+        return "This product is expired. Do not use it."
+    if days_remaining == 0:
+        return "Warning. This product expires today."
     if status == "warning":
-        if days_remaining == 0:
-            return "Warning, this product expires today. Be careful."
-        return f"Warning, only {_english_day_count(days_remaining)} left. Be careful."
-    return f"{_english_day_count(days_remaining)} remaining before expiration."
+        return f"Warning. Only {_english_day_count(days_remaining)} remaining before expiration."
+    return f"This product is safe. {_english_day_count(days_remaining)} remaining before expiration."
 
 
 def _build_remaining_time_text_v2(language: str, days_remaining: int | None) -> str | None:
@@ -1012,7 +1043,7 @@ def _build_remaining_time_text_v2(language: str, days_remaining: int | None) -> 
         return f"Expired {_english_day_count(abs(days_remaining))} ago"
     if days_remaining == 0:
         return "Expires today"
-    return f"{_english_day_count(days_remaining)} remain before expiration"
+    return f"{_english_day_count(days_remaining)} remaining before expiration"
 
 
 def _build_spoken_message_v2(
@@ -1058,9 +1089,11 @@ def _build_spoken_message_v2(
 
     if status == "expired":
         return "This product is expired. Do not use it."
+    if days_remaining == 0:
+        return "Warning. This product expires today."
     if status == "warning":
-        return f"Warning. Only {_english_day_count(days_remaining)} remain before expiration."
-    return f"This product is safe. {_english_day_count(days_remaining)} remain before expiration."
+        return f"Warning. Only {_english_day_count(days_remaining)} remaining before expiration."
+    return f"This product is safe. {_english_day_count(days_remaining)} remaining before expiration."
 
 
 def get_unreadable_message(language: str) -> str:
@@ -1183,6 +1216,23 @@ class ExpiryService:
                     break
 
             best_ocr = _best_date_candidate(ocr_candidates)
+            if (
+                detection_profile.include_zoom_crop_pass
+                and not _should_fast_accept_ocr_candidates(ocr_candidates, detection_profile)
+            ):
+                zoom_crop_variants = await loop.run_in_executor(
+                    None,
+                    lambda: _build_zoom_crop_variants(image, detection_profile.target_dimension),
+                )
+                for crop_variant in zoom_crop_variants:
+                    variant_text, variant_candidates = await collect_variant_text(crop_variant)
+                    if variant_text and variant_text not in seen_texts:
+                        seen_texts.add(variant_text)
+                        normalized_texts.append(variant_text)
+                    ocr_candidates.extend(variant_candidates)
+                    if _should_fast_accept_ocr_candidates(ocr_candidates, detection_profile):
+                        break
+                best_ocr = _best_date_candidate(ocr_candidates)
             if (
                 not _should_fast_accept_ocr_candidates(ocr_candidates, detection_profile)
                 and inverted_task is not None

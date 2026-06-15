@@ -96,7 +96,7 @@ const TEXT_SECONDARY = '#A9BBC6';
 const DEFAULT_CAPTURE_QUALITY = 0.78;
 const OBJECT_ANALYSIS_CAPTURE_QUALITY = 0.42;
 const OCR_CAPTURE_QUALITY = 0.48;
-const EXPIRY_CAPTURE_QUALITY = 0.5;
+const EXPIRY_CAPTURE_QUALITY = 0.72;
 const TAP_CAPTURE_ARM_DELAY_MS = 650;
 const LIVE_SAFE_SPEECH_COOLDOWN_MS = 9000;
 const LIVE_WARNING_SPEECH_COOLDOWN_MS = 6500;
@@ -1219,10 +1219,6 @@ function buildExpirySummaryFromBackend(
     return [spokenMessage, assistantMessage].filter(Boolean).join(' ').trim();
   }
 
-  if (response.retry_hint?.trim()) {
-    return [response.retry_hint.trim(), assistantMessage].filter(Boolean).join(' ').trim();
-  }
-
   if (!response.expiry_date_iso) {
     return [t('expiry.noDate'), assistantMessage].filter(Boolean).join(' ').trim();
   }
@@ -1316,7 +1312,7 @@ function getDetailedDaysRemainingLabel(
       if (days === 0) {
         return 'Expires today.';
       }
-      return `${days} day${days === 1 ? '' : 's'} remain before expiration.`;
+      return `${days} day${days === 1 ? '' : 's'} remaining before expiration.`;
     default:
       if (days < 0) {
         return `Expire depuis ${Math.abs(days)} jour${Math.abs(days) === 1 ? '' : 's'}.`;
@@ -1461,10 +1457,6 @@ function buildExpirySpokenSummaryFromBackendV2(
     return spokenMessage;
   }
 
-  if (response.retry_hint?.trim()) {
-    return response.retry_hint.trim();
-  }
-
   if (!response.expiry_date_iso) {
     return t('expiry.noDate');
   }
@@ -1493,11 +1485,15 @@ function buildExpiryDisplaySummaryFromBackend(
     return t('expiry.noDate');
   }
 
+  const spokenMessage = response.spoken_message?.trim();
   const assistantMessage = response.assistant_alert_message?.trim();
-  const retryHint = response.retry_hint?.trim();
+
+  if (spokenMessage) {
+    return [spokenMessage, assistantMessage].filter(Boolean).join(' ').trim();
+  }
 
   if (!response.expiry_date_iso) {
-    return [t('expiry.noDate'), retryHint, assistantMessage].filter(Boolean).join(' ').trim();
+    return [t('expiry.noDate'), assistantMessage].filter(Boolean).join(' ').trim();
   }
 
   const bestGuess = t('expiry.bestGuess', { date: response.expiry_date_iso });
@@ -1513,10 +1509,68 @@ function buildExpiryDisplaySummaryFromBackend(
     bestGuess,
     summary,
     assistantMessage || null,
-    retryHint || null,
   ];
 
   return sections.filter(Boolean).join(' ').trim() || t('expiry.noDate');
+}
+
+function getCurrentDateIsoString(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function isBackendConnectivityError(error: unknown): boolean {
+  if (!(error instanceof Error) || !error.message) {
+    return false;
+  }
+
+  const message = error.message.toLowerCase();
+  return (
+    message.includes('unable to reach the backend') ||
+    message.includes('network request failed') ||
+    message.includes('failed to fetch') ||
+    message.includes('fetch failed') ||
+    message.includes('network error')
+  );
+}
+
+function getExpiryBackendUnavailableMessage(language: ObjectAnalysisLanguage): string {
+  switch (language) {
+    case 'ar':
+      return 'تحليل تاريخ الصلاحية غير متاح حاليا. تحقق من الاتصال ثم حاول مرة أخرى.';
+    case 'fr':
+      return "L'analyse de la date d'expiration est indisponible pour le moment. Verifiez la connexion et reessayez.";
+    default:
+      return 'Expiry analysis is unavailable right now. Check the connection and try again.';
+  }
+}
+
+function buildFrontendExpiryResult(
+  spokenMessage: string,
+  detectionSource: string
+): BackendExpiryResult {
+  return {
+    all_dates: [],
+    assistant_alert_message: null,
+    assistant_alert_required: false,
+    assistant_alert_sent: false,
+    assistant_alert_status: 'not_requested',
+    current_date_iso: getCurrentDateIsoString(),
+    days_remaining: null,
+    detection_source: detectionSource,
+    expiry_date_iso: null,
+    is_expired: null,
+    paired_assistant_count: 0,
+    remaining_time_text: null,
+    retry_hint: null,
+    risk_level: 'UNKNOWN',
+    spoken_message: spokenMessage,
+    status: 'unknown',
+    vibration_mode: 'none',
+  };
 }
 
 function getExpiryManualCaptureHint(
@@ -2085,21 +2139,18 @@ export default function CameraScanner({
   const applyExpiryHaptics = useCallback(
     async (expiryResult: BackendExpiryResponse['result'] | undefined) => {
       const expiryStatus = expiryResult?.status ?? 'unknown';
+      const vibrationMode = expiryResult?.vibration_mode ?? 'none';
 
-      if (expiryStatus === 'expired') {
+      if (vibrationMode === 'continuous' || expiryStatus === 'expired') {
         await hapticVibrateExact(LIVE_EXPIRY_DANGER_VIBRATION_PATTERN, 'heavy');
         return;
       }
 
       stopHapticVibration();
 
-      if (expiryStatus === 'warning') {
+      if (vibrationMode === 'warning_pulse' || expiryStatus === 'warning') {
         await hapticVibrateExact(LIVE_EXPIRY_WARNING_VIBRATION_PATTERN, 'medium');
         return;
-      }
-
-      if (expiryStatus !== 'safe') {
-        await hapticFeedback('warning');
       }
     },
     []
@@ -2163,7 +2214,7 @@ export default function CameraScanner({
       const isOcrCapture = !isUnifiedAnalysisCapture && !isObjectAnalysisMode && !isExpiryCheckMode;
       const isLiveObjectAnalysisCapture = isObjectAnalysisMode && !isUnifiedAnalysisCapture;
       const shouldCaptureBase64 = isUnifiedAnalysisCapture;
-      const expirySpeed = options.expirySpeed ?? 'balanced';
+      const expirySpeed = options.expirySpeed ?? (isExpiryCheckMode ? 'realtime' : 'balanced');
       if (!options.skipSpeechReset) {
         stopSpeaking();
       }
@@ -2195,7 +2246,7 @@ export default function CameraScanner({
             : DEFAULT_CAPTURE_QUALITY,
         // OCR prefers Expo's processed output so the uploaded image keeps the expected
         // orientation for the backend pipeline.
-        skipProcessing: !isUnifiedAnalysisCapture && !isOcrCapture,
+        skipProcessing: !isUnifiedAnalysisCapture && !isOcrCapture && !isExpiryCheckMode,
       });
 
       if (!options.skipProcessingAnnouncement && !isOcrCapture && !isExpiryCheckMode) {
@@ -2276,14 +2327,39 @@ export default function CameraScanner({
           return;
         }
       } else if (isExpiryCheckMode) {
-        const data = await api.uploadFile<BackendExpiryResponse>('/ai/expiry', photo.uri, 'file', {
-          language: analysisLanguage,
-          speed: expirySpeed,
-        });
-        if (!data.ok) {
-          throw new Error(data.message || t('common.error'));
+        const isCapturedImageReady = await waitForCapturedImageToPersist(photo.uri);
+        if (!isCapturedImageReady) {
+          const recaptureMessage = getExpiryManualCaptureHintV2(
+            analysisLanguage,
+            allowTapAnywhereCapture
+          );
+          setFeedbackMessage(recaptureMessage);
+          setScannerState('empty');
+          await hapticFeedback('warning');
+          speakDetectedTextInBackground(recaptureMessage);
+          return;
         }
-        expiryResult = data.result;
+
+        try {
+          const data = await api.uploadFile<BackendExpiryResponse>('/ai/expiry', photo.uri, 'file', {
+            language: analysisLanguage,
+            speed: expirySpeed,
+          });
+          if (!data.ok) {
+            throw new Error(data.message || t('common.error'));
+          }
+          expiryResult = data.result;
+        } catch (expiryError) {
+          if (!isBackendConnectivityError(expiryError)) {
+            throw expiryError;
+          }
+
+          expiryResult =
+            buildFrontendExpiryResult(
+              getExpiryBackendUnavailableMessage(analysisLanguage),
+              'backend-unavailable'
+            );
+        }
         nextExpiryResultDetails = expiryResult ?? null;
         resultText = buildExpiryDisplaySummaryFromBackend(expiryResult, analysisLanguage, t).trim();
         spokenResultText = buildExpirySpokenSummaryFromBackendV2(
@@ -2367,11 +2443,14 @@ export default function CameraScanner({
         }
 
         if (isExpiryCheckMode) {
-          const retryMessage = expiryResult?.retry_hint?.trim() || emptyResultMessage;
-          setFeedbackMessage(retryMessage);
+          const fallbackMessage =
+            spokenResultText ||
+            buildExpirySummaryFromBackend(expiryResult, analysisLanguage, t).trim() ||
+            emptyResultMessage;
+          setFeedbackMessage(fallbackMessage);
           setScannerState('empty');
           await hapticFeedback('warning');
-          speakDetectedTextInBackground(retryMessage);
+          speakDetectedTextInBackground(fallbackMessage);
           return;
         }
 
@@ -2379,17 +2458,6 @@ export default function CameraScanner({
         setScannerState('empty');
         await hapticFeedback('warning');
         speakDetectedTextInBackground(ocrRecapturePrompt);
-        return;
-      }
-
-      if (isExpiryCheckMode && expiryResult?.status === 'unknown') {
-        stopHapticVibration();
-        const retryMessage =
-          expiryResult.retry_hint?.trim() || spokenResultText || resultText || emptyResultMessage;
-        setFeedbackMessage(retryMessage);
-        setScannerState('empty');
-        await hapticFeedback('warning');
-        speakDetectedTextInBackground(retryMessage);
         return;
       }
 
@@ -2522,7 +2590,7 @@ export default function CameraScanner({
     try {
       await handleCapture({
         forceSpeech: isObjectAnalysisMode,
-        expirySpeed: isExpiryCheckMode ? 'balanced' : undefined,
+        expirySpeed: isExpiryCheckMode ? 'realtime' : undefined,
       });
     } finally {
       captureGestureLockRef.current = false;

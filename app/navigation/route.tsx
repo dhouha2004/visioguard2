@@ -79,6 +79,7 @@ const TURN_GEOFENCE_METERS = 8;
 const CONTINUE_STRAIGHT_MIN_METERS = 25;
 const CONTINUE_CUE_INTERVAL_MS = 15000;
 const CONTINUE_CUE_MOVEMENT_METERS = 20;
+const PREPARE_TURN_CUE_DISTANCE_METERS = 18;
 const LOCATION_UPDATE_INTERVAL_MS = 2000;
 const AUTO_VISION_ANALYSIS_INITIAL_DELAY_MS = 1200;
 const AUTO_VISION_ANALYSIS_INTERVAL_MS = 4500;
@@ -136,6 +137,7 @@ const GUIDANCE_SETUP_COMMANDS = new Set([
   'demarrer le guidage vocal',
   'demarrer le guidage vocale',
 ]);
+const NON_ACTIONABLE_STEP_TYPES = new Set(['continue', 'depart', 'new name', 'notification']);
 
 function getMimeType(photo: CameraCapturedPicture): string {
   if (photo.uri.startsWith('data:')) {
@@ -225,6 +227,104 @@ function formatDistanceForSpeech(distanceMeters: number, language: string): stri
   return `${roundedDistance} meters`;
 }
 
+type NavigationStepProgress = {
+  finalApproach: boolean;
+  order: number;
+  total: number;
+};
+
+function getNavigationStepProgress(
+  route: NavigationRoute | null | undefined,
+  currentStepIndex: number
+): NavigationStepProgress | null {
+  if (!route?.steps.length) {
+    return null;
+  }
+
+  const currentStep = route.steps[currentStepIndex] ?? null;
+  const actionableIndices = route.steps.reduce<number[]>((indices, step, index) => {
+    if (step.maneuver_type === 'arrive') {
+      return indices;
+    }
+
+    if (NON_ACTIONABLE_STEP_TYPES.has(step.maneuver_type.toLowerCase())) {
+      return indices;
+    }
+
+    indices.push(index);
+    return indices;
+  }, []);
+
+  if (!actionableIndices.length) {
+    if (currentStep?.maneuver_type === 'arrive') {
+      return { finalApproach: true, order: 1, total: 1 };
+    }
+
+    return null;
+  }
+
+  if (currentStep?.maneuver_type === 'arrive') {
+    return {
+      finalApproach: true,
+      order: actionableIndices.length,
+      total: actionableIndices.length,
+    };
+  }
+
+  const order = actionableIndices.indexOf(currentStepIndex) + 1;
+  if (order <= 0) {
+    return null;
+  }
+
+  return {
+    finalApproach: false,
+    order,
+    total: actionableIndices.length,
+  };
+}
+
+function buildStepProgressLabel(
+  route: NavigationRoute | null | undefined,
+  currentStepIndex: number,
+  language: AppLanguage
+): string | null {
+  const progress = getNavigationStepProgress(route, currentStepIndex);
+  if (!progress) {
+    return null;
+  }
+
+  if (progress.finalApproach) {
+    return language === 'fr' ? 'Derniere etape' : 'Final step';
+  }
+
+  if (language === 'fr') {
+    return `Etape ${progress.order} sur ${progress.total}`;
+  }
+
+  return `Step ${progress.order} of ${progress.total}`;
+}
+
+function buildDestinationApproachInstruction(
+  distanceToStepMeters: number | null,
+  language: AppLanguage
+): string {
+  const baseInstruction =
+    language === 'fr'
+      ? 'Continuez tout droit jusqu a votre destination'
+      : 'Continue straight to your destination';
+
+  if (distanceToStepMeters === null || !Number.isFinite(distanceToStepMeters)) {
+    return `${baseInstruction}.`;
+  }
+
+  const distanceText = formatDistanceForSpeech(distanceToStepMeters, language);
+  if (language === 'fr') {
+    return `${baseInstruction} sur ${distanceText}.`;
+  }
+
+  return `${baseInstruction} for ${distanceText}.`;
+}
+
 function buildContinueStraightInstruction(
   distanceToStepMeters: number | null,
   language: AppLanguage
@@ -257,7 +357,7 @@ function buildUpcomingTurnInstruction(
   }
 
   if (step.maneuver_type === 'arrive') {
-    return getNavigationCopy(language).arrived;
+    return buildDestinationApproachInstruction(distanceToStepMeters, language);
   }
 
   const baseInstruction = trimTrailingPunctuation(getTurnInstruction(step, language, 'upcoming'));
@@ -275,6 +375,69 @@ function buildUpcomingTurnInstruction(
   }
 
   return `${baseInstruction} in ${distanceText}.`;
+}
+
+function buildBlindStepByStepInstruction(
+  route: NavigationRoute | null | undefined,
+  currentStepIndex: number,
+  distanceToStepMeters: number | null,
+  language: AppLanguage
+): string {
+  const currentStep = route?.steps[currentStepIndex] ?? null;
+  const routeSegmentInstruction = (() => {
+    if (!currentStep) {
+      return buildContinueStraightInstruction(distanceToStepMeters, language);
+    }
+
+    if (currentStep.maneuver_type === 'arrive') {
+      return buildDestinationApproachInstruction(distanceToStepMeters, language);
+    }
+
+    const straightSegmentInstruction = trimTrailingPunctuation(
+      buildContinueStraightInstruction(distanceToStepMeters, language)
+    );
+    const turnInstruction = trimTrailingPunctuation(
+      getTurnInstruction(currentStep, language, 'upcoming')
+    );
+    const spokenTurnInstruction =
+      language === 'ar' ? turnInstruction : lowercaseLeadingLetter(turnInstruction);
+
+    if (language === 'fr') {
+      return `${straightSegmentInstruction}, puis ${spokenTurnInstruction}.`;
+    }
+
+    return `${straightSegmentInstruction}, then ${spokenTurnInstruction}.`;
+  })();
+
+  return joinNavigationSentences([
+    buildStepProgressLabel(route, currentStepIndex, language),
+    routeSegmentInstruction,
+  ]);
+}
+
+function buildBlindImmediateInstruction(
+  route: NavigationRoute | null | undefined,
+  currentStepIndex: number,
+  language: AppLanguage
+): string {
+  return joinNavigationSentences([
+    buildStepProgressLabel(route, currentStepIndex, language),
+    getTurnInstruction(route?.steps[currentStepIndex] ?? null, language, 'now'),
+  ]);
+}
+
+function buildPrepareTurnInstruction(
+  route: NavigationRoute | null | undefined,
+  currentStepIndex: number,
+  distanceToStepMeters: number | null,
+  language: AppLanguage
+): string {
+  const prepLabel = language === 'fr' ? 'Preparez-vous' : 'Get ready';
+  return joinNavigationSentences([
+    buildStepProgressLabel(route, currentStepIndex, language),
+    prepLabel,
+    buildUpcomingTurnInstruction(route?.steps[currentStepIndex] ?? null, distanceToStepMeters, language),
+  ]);
 }
 
 function buildRouteReadyInstruction(
@@ -298,6 +461,36 @@ function buildFollowUpRouteInstruction(
   const connector = language === 'fr' ? 'Puis' : language === 'ar' ? 'ثم' : 'Then';
   const instruction = trimTrailingPunctuation(
     buildUpcomingTurnInstruction(nextStep, distanceToStepMeters, language)
+  );
+  const spokenInstruction =
+    language === 'ar' ? instruction : lowercaseLeadingLetter(instruction);
+
+  return `${connector} ${spokenInstruction}.`;
+}
+
+function buildRouteReadyStepByStepInstruction(
+  route: NavigationRoute,
+  currentStepIndex: number,
+  distanceToStepMeters: number | null,
+  language: AppLanguage
+): string {
+  const readyText =
+    language === 'fr' ? 'Itineraire pret' : language === 'ar' ? 'Route ready' : 'Route ready';
+  return joinNavigationSentences([
+    readyText,
+    buildBlindStepByStepInstruction(route, currentStepIndex, distanceToStepMeters, language),
+  ]);
+}
+
+function buildFollowUpStepByStepInstruction(
+  route: NavigationRoute | null | undefined,
+  currentStepIndex: number,
+  distanceToStepMeters: number | null,
+  language: AppLanguage
+): string {
+  const connector = language === 'fr' ? 'Puis' : language === 'ar' ? 'Ø«Ù…' : 'Then';
+  const instruction = trimTrailingPunctuation(
+    buildBlindStepByStepInstruction(route, currentStepIndex, distanceToStepMeters, language)
   );
   const spokenInstruction =
     language === 'ar' ? instruction : lowercaseLeadingLetter(instruction);
@@ -572,16 +765,17 @@ export default function NavigationScreen() {
   const colorTheme = useSettingsStore((state) => state.settings.color_theme);
   const isBlindMode = mode === 'blind';
   const turnGeofenceMeters = isBlindMode ? 12 : TURN_GEOFENCE_METERS;
-  const continueStraightMinMeters = isBlindMode ? 16 : CONTINUE_STRAIGHT_MIN_METERS;
-  const continueCueIntervalMs = isBlindMode ? 9000 : CONTINUE_CUE_INTERVAL_MS;
-  const continueCueMovementMeters = isBlindMode ? 10 : CONTINUE_CUE_MOVEMENT_METERS;
+  const continueStraightMinMeters = isBlindMode ? 10 : CONTINUE_STRAIGHT_MIN_METERS;
+  const continueCueIntervalMs = isBlindMode ? 6500 : CONTINUE_CUE_INTERVAL_MS;
+  const continueCueMovementMeters = isBlindMode ? 6 : CONTINUE_CUE_MOVEMENT_METERS;
   const locationUpdateIntervalMs = isBlindMode ? 1500 : LOCATION_UPDATE_INTERVAL_MS;
   const locationDistanceIntervalMeters = isBlindMode ? 2 : 3;
   const autoVisionAnalysisInitialDelayMs = isBlindMode
     ? 900
     : AUTO_VISION_ANALYSIS_INITIAL_DELAY_MS;
   const autoVisionAnalysisIntervalMs = isBlindMode ? 3000 : AUTO_VISION_ANALYSIS_INTERVAL_MS;
-  const upcomingTurnCueDistanceMeters = isBlindMode ? 45 : UPCOMING_TURN_CUE_DISTANCE_METERS;
+  const upcomingTurnCueDistanceMeters = isBlindMode ? 55 : UPCOMING_TURN_CUE_DISTANCE_METERS;
+  const prepareTurnCueDistanceMeters = isBlindMode ? 20 : PREPARE_TURN_CUE_DISTANCE_METERS;
   const visionDangerRepeatCooldownMs = isBlindMode
     ? 2500
     : VISION_DANGER_REPEAT_COOLDOWN_MS;
@@ -686,6 +880,7 @@ export default function NavigationScreen() {
   const lastStraightCueAtRef = useRef(0);
   const lastStraightCueLocationRef = useRef<NavigationPoint | null>(null);
   const lastUpcomingTurnCueStepRef = useRef(-1);
+  const lastPrepareTurnCueStepRef = useRef(-1);
   const lastTurnCueStepRef = useRef(-1);
   const lastWeakGpsCueAtRef = useRef(0);
   const gpsAccuracyRef = useRef<number | null>(null);
@@ -797,6 +992,7 @@ export default function NavigationScreen() {
       lastStraightCueAtRef.current = 0;
       lastStraightCueLocationRef.current = null;
       lastUpcomingTurnCueStepRef.current = -1;
+      lastPrepareTurnCueStepRef.current = -1;
       lastTurnCueStepRef.current = -1;
       lastWeakGpsCueAtRef.current = 0;
       gpsAccuracyRef.current = null;
@@ -970,6 +1166,7 @@ export default function NavigationScreen() {
     lastStraightCueAtRef.current = 0;
     lastStraightCueLocationRef.current = null;
     lastUpcomingTurnCueStepRef.current = -1;
+    lastPrepareTurnCueStepRef.current = -1;
     lastTurnCueStepRef.current = -1;
     lastWeakGpsCueAtRef.current = 0;
     gpsAccuracyRef.current = null;
@@ -1105,10 +1302,11 @@ export default function NavigationScreen() {
       return;
     }
 
-    lastAssistantAlertRef.current = {
+    const nextAlertMarker = {
       at: now,
       key: guidance.dedupeKey,
     };
+    lastAssistantAlertRef.current = nextAlertMarker;
 
     try {
       const detectedAtIso = new Date().toISOString();
@@ -1136,6 +1334,9 @@ export default function NavigationScreen() {
         });
       }
     } catch {
+      if (lastAssistantAlertRef.current === nextAlertMarker) {
+        lastAssistantAlertRef.current = previousAlert;
+      }
       // Danger alerts are best-effort. Local voice and vibration remain primary safety signals.
     }
   }
@@ -1164,10 +1365,11 @@ export default function NavigationScreen() {
       return;
     }
 
-    lastEmergencyEscalationRef.current = {
+    const nextEmergencyMarker = {
       at: now,
       key: guidance.dedupeKey,
     };
+    lastEmergencyEscalationRef.current = nextEmergencyMarker;
 
     try {
       const detectedAtIso = new Date().toISOString();
@@ -1204,6 +1406,9 @@ export default function NavigationScreen() {
         title: lowVisionUiCopy.emergencyAlertTitle,
       });
     } catch {
+      if (lastEmergencyEscalationRef.current === nextEmergencyMarker) {
+        lastEmergencyEscalationRef.current = previousEmergency;
+      }
       // Emergency escalation is best-effort. Core guidance must remain responsive.
     }
   }
@@ -1223,9 +1428,13 @@ export default function NavigationScreen() {
       ? copy.arrived
       : visionGuidance?.spokenText
         ? visionGuidance.spokenText
-        : distanceToStep !== null && distanceToStep <= turnGeofenceMeters
-          ? getTurnInstruction(nextStep, language, 'now')
-          : buildUpcomingTurnInstruction(nextStep, distanceToStep, language);
+        : route && isBlindMode
+          ? distanceToStep !== null && distanceToStep <= turnGeofenceMeters
+            ? buildBlindImmediateInstruction(route, currentStepIndex, language)
+            : buildBlindStepByStepInstruction(route, currentStepIndex, distanceToStep, language)
+          : distanceToStep !== null && distanceToStep <= turnGeofenceMeters
+            ? getTurnInstruction(nextStep, language, 'now')
+            : buildUpcomingTurnInstruction(nextStep, distanceToStep, language);
     void speakNavigationCue(cue, language, { interrupt: true, priority: 'high' });
   }
 
@@ -1499,28 +1708,25 @@ export default function NavigationScreen() {
       }
 
       const nextIndex = getNextActionableStepIndex(refreshedRoute.steps, 0);
+      const refreshedDistanceToStep = haversineDistanceMeters(from, {
+        lat: refreshedRoute.steps[nextIndex].lat,
+        lng: refreshedRoute.steps[nextIndex].lng,
+      });
       routeRef.current = refreshedRoute;
       destinationRef.current = { lat: refreshedRoute.dest_lat, lng: refreshedRoute.dest_lng };
       currentStepIndexRef.current = nextIndex;
       lastUpcomingTurnCueStepRef.current = -1;
+      lastPrepareTurnCueStepRef.current = -1;
       lastTurnCueStepRef.current = -1;
       lastStraightCueAtRef.current = 0;
       lastStraightCueLocationRef.current = null;
       currentLocationRef.current = from;
-      distanceToStepRef.current = haversineDistanceMeters(from, {
-        lat: refreshedRoute.steps[nextIndex].lat,
-        lng: refreshedRoute.steps[nextIndex].lng,
-      });
+      distanceToStepRef.current = refreshedDistanceToStep;
 
       startTransition(() => {
         setRoute(refreshedRoute);
         setCurrentStepIndex(nextIndex);
-        setDistanceToStep(
-          haversineDistanceMeters(from, {
-            lat: refreshedRoute.steps[nextIndex].lat,
-            lng: refreshedRoute.steps[nextIndex].lng,
-          })
-        );
+        setDistanceToStep(refreshedDistanceToStep);
         setDistanceToDestination(
           haversineDistanceMeters(from, {
             lat: refreshedRoute.dest_lat,
@@ -1529,6 +1735,26 @@ export default function NavigationScreen() {
         );
         setIsRecalculating(false);
       });
+
+      void speakNavigationCue(
+        isBlindMode
+          ? buildBlindStepByStepInstruction(
+              refreshedRoute,
+              nextIndex,
+              refreshedDistanceToStep,
+              language
+            )
+          : buildUpcomingTurnInstruction(
+              refreshedRoute.steps[nextIndex] ?? null,
+              refreshedDistanceToStep,
+              language
+            ),
+        language,
+        {
+          interrupt: !hasRecentDangerCue(),
+          priority: hasRecentDangerCue() ? 'normal' : 'high',
+        }
+      );
     } catch (error) {
       startTransition(() => {
         setIsRecalculating(false);
@@ -1678,6 +1904,10 @@ export default function NavigationScreen() {
             ? visionWarningRepeatCooldownMs
             : VISION_CLEAR_REPEAT_COOLDOWN_MS;
 
+      if (riskRank >= 2) {
+        lastVisionDangerAtRef.current = now;
+      }
+
       if (previousCue?.key === guidance.dedupeKey && now - previousCue.at < cooldown) {
         return;
       }
@@ -1686,10 +1916,6 @@ export default function NavigationScreen() {
         at: now,
         key: guidance.dedupeKey,
       };
-
-      if (riskRank >= 2) {
-        lastVisionDangerAtRef.current = now;
-      }
 
       void playSeverityHaptics(guidance.severity);
       void maybeSendAssistantDangerAlert(guidance);
@@ -1897,10 +2123,49 @@ export default function NavigationScreen() {
       return;
     }
 
+    const activeVisionRisk = getNavigationVisionRiskRank(
+      visionGuidanceRef.current?.riskLevel ?? 'none'
+    );
+    const dangerCueCoolingDown =
+      activeVisionRisk >= 2 &&
+      lastVisionCueRef.current &&
+      Date.now() - lastVisionCueRef.current.at < visionWarningRepeatCooldownMs;
+
     if (activeStep.maneuver_type === 'arrive') {
       if (distanceStep <= turnGeofenceMeters) {
         finishNavigation();
+        return;
       }
+
+      if (dangerCueCoolingDown) {
+        return;
+      }
+
+      const now = Date.now();
+      const movedEnough =
+        !lastStraightCueLocationRef.current ||
+        haversineDistanceMeters(locationPoint, lastStraightCueLocationRef.current) >=
+          continueCueMovementMeters;
+      const timeReady = now - lastStraightCueAtRef.current >= continueCueIntervalMs;
+
+      if (!movedEnough || !timeReady) {
+        return;
+      }
+
+      lastStraightCueAtRef.current = now;
+      lastStraightCueLocationRef.current = locationPoint;
+      void speakNavigationCue(
+        isBlindMode
+          ? buildBlindStepByStepInstruction(
+              activeRoute,
+              currentStepIndexRef.current,
+              distanceStep,
+              language
+            )
+          : buildDestinationApproachInstruction(distanceStep, language),
+        language,
+        { priority: isBlindMode ? 'normal' : 'low' }
+      );
       return;
     }
 
@@ -1911,7 +2176,14 @@ export default function NavigationScreen() {
     ) {
       lastUpcomingTurnCueStepRef.current = currentStepIndexRef.current;
       void speakNavigationCue(
-        buildUpcomingTurnInstruction(activeStep, distanceStep, language),
+        isBlindMode
+          ? buildBlindStepByStepInstruction(
+              activeRoute,
+              currentStepIndexRef.current,
+              distanceStep,
+              language
+            )
+          : buildUpcomingTurnInstruction(activeStep, distanceStep, language),
         language,
         {
           interrupt: distanceStep <= turnGeofenceMeters + 4 || !hasRecentDangerCue(),
@@ -1920,13 +2192,36 @@ export default function NavigationScreen() {
       );
     }
 
+    if (
+      isBlindMode &&
+      distanceStep <= prepareTurnCueDistanceMeters &&
+      distanceStep > turnGeofenceMeters &&
+      lastPrepareTurnCueStepRef.current !== currentStepIndexRef.current
+    ) {
+      lastPrepareTurnCueStepRef.current = currentStepIndexRef.current;
+      void speakNavigationCue(
+        buildPrepareTurnInstruction(activeRoute, currentStepIndexRef.current, distanceStep, language),
+        language,
+        {
+          interrupt: !hasRecentDangerCue(),
+          priority: 'high',
+        }
+      );
+    }
+
     if (distanceStep <= turnGeofenceMeters && lastTurnCueStepRef.current !== currentStepIndexRef.current) {
       lastTurnCueStepRef.current = currentStepIndexRef.current;
       void hapticFeedback('medium');
-      void speakNavigationCue(getTurnInstruction(activeStep, language, 'now'), language, {
-        interrupt: true,
-        priority: 'critical',
-      });
+      void speakNavigationCue(
+        isBlindMode
+          ? buildBlindImmediateInstruction(activeRoute, currentStepIndexRef.current, language)
+          : getTurnInstruction(activeStep, language, 'now'),
+        language,
+        {
+          interrupt: true,
+          priority: 'critical',
+        }
+      );
 
       const nextIndex = getNextActionableStepIndex(activeRoute.steps, currentStepIndexRef.current + 1);
       const nextRouteStep = activeRoute.steps[nextIndex] ?? null;
@@ -1937,14 +2232,21 @@ export default function NavigationScreen() {
           })
         : 0;
       currentStepIndexRef.current = nextIndex;
+      distanceToStepRef.current = nextDistanceToStep;
       lastStraightCueAtRef.current = 0;
       lastStraightCueLocationRef.current = locationPoint;
+      lastPrepareTurnCueStepRef.current = -1;
       lastUpcomingTurnCueStepRef.current =
         isBlindMode && !hasRecentDangerCue() ? nextIndex : -1;
 
       if (isBlindMode && !hasRecentDangerCue()) {
         void speakNavigationCue(
-          buildFollowUpRouteInstruction(nextRouteStep, nextDistanceToStep, language),
+          buildFollowUpStepByStepInstruction(
+            activeRoute,
+            nextIndex,
+            nextDistanceToStep,
+            language
+          ),
           language,
           { priority: 'high' }
         );
@@ -1961,14 +2263,7 @@ export default function NavigationScreen() {
       return;
     }
 
-    const activeVisionRisk = getNavigationVisionRiskRank(
-      visionGuidanceRef.current?.riskLevel ?? 'none'
-    );
-    if (
-      activeVisionRisk >= 2 &&
-      lastVisionCueRef.current &&
-      Date.now() - lastVisionCueRef.current.at < visionWarningRepeatCooldownMs
-    ) {
+    if (dangerCueCoolingDown) {
       return;
     }
 
@@ -1986,7 +2281,9 @@ export default function NavigationScreen() {
     lastStraightCueAtRef.current = now;
     lastStraightCueLocationRef.current = locationPoint;
     void speakNavigationCue(
-      buildContinueStraightInstruction(distanceStep, language),
+      isBlindMode
+        ? buildBlindStepByStepInstruction(activeRoute, currentStepIndexRef.current, distanceStep, language)
+        : buildContinueStraightInstruction(distanceStep, language),
       language,
       { priority: 'low' }
     );
@@ -2087,11 +2384,18 @@ export default function NavigationScreen() {
       appendNavigationFeed({
         body: joinNavigationSentences([
           fetchedRoute.destination_label?.trim() || requestedDestination,
-          buildUpcomingTurnInstruction(
-            fetchedRoute.steps[nextIndex] ?? null,
-            distanceToStepRef.current,
-            language
-          ),
+          isBlindMode
+            ? buildBlindStepByStepInstruction(
+                fetchedRoute,
+                nextIndex,
+                distanceToStepRef.current,
+                language
+              )
+            : buildUpcomingTurnInstruction(
+                fetchedRoute.steps[nextIndex] ?? null,
+                distanceToStepRef.current,
+                language
+              ),
           `${lowVisionUiCopy.distanceRemainingLabel}: ${formatDistanceForDisplay(
             fetchedRoute.total_distance
           )}`,
@@ -2106,11 +2410,18 @@ export default function NavigationScreen() {
 
       void hapticFeedback('success');
       void speakNavigationCue(
-        buildRouteReadyInstruction(
-          fetchedRoute.steps[nextIndex] ?? null,
-          distanceToStepRef.current,
-          language
-        ),
+        isBlindMode
+          ? buildRouteReadyStepByStepInstruction(
+              fetchedRoute,
+              nextIndex,
+              distanceToStepRef.current,
+              language
+            )
+          : buildRouteReadyInstruction(
+              fetchedRoute.steps[nextIndex] ?? null,
+              distanceToStepRef.current,
+              language
+            ),
         language,
         { interrupt: true, priority: 'high' }
       );
@@ -2161,6 +2472,15 @@ export default function NavigationScreen() {
   const upcomingTurnText = isArrived
     ? copy.arrived
     : buildUpcomingTurnInstruction(nextStep, distanceToStep, language);
+  const spokenRouteGuidanceText = route
+    ? isBlindMode
+      ? distanceToStep !== null && distanceToStep <= turnGeofenceMeters
+        ? buildBlindImmediateInstruction(route, currentStepIndex, language)
+        : buildBlindStepByStepInstruction(route, currentStepIndex, distanceToStep, language)
+      : distanceToStep !== null && distanceToStep <= turnGeofenceMeters
+        ? getTurnInstruction(nextStep, language, 'now')
+        : upcomingTurnText || copy.routeReady
+    : null;
   const commandVoiceHint =
     'commandHint' in voiceCopy
       ? voiceCopy.commandHint
@@ -2183,10 +2503,7 @@ export default function NavigationScreen() {
             voiceInputError ??
             gpsWarning ??
             (route
-              ? visionGuidance?.spokenText ||
-                (distanceToStep !== null && distanceToStep <= turnGeofenceMeters
-                  ? getTurnInstruction(nextStep, language, 'now')
-                  : upcomingTurnText || copy.routeReady)
+              ? visionGuidance?.spokenText || spokenRouteGuidanceText || copy.routeReady
               : permissionBody ?? copy.setupHint);
 
   useEffect(() => {
@@ -2206,10 +2523,7 @@ export default function NavigationScreen() {
     const cue = isArrived
       ? copy.arrived
       : route
-        ? visionGuidance?.spokenText?.trim() ||
-          (distanceToStep !== null && distanceToStep <= turnGeofenceMeters
-            ? getTurnInstruction(nextStep, language, 'now')
-            : upcomingTurnText || copy.routeReady)
+        ? visionGuidance?.spokenText?.trim() || spokenRouteGuidanceText || copy.routeReady
         : permissionBody ?? (isBlindMode ? blindUiCopy.voiceControlBody : copy.setupHint);
 
     const trimmedCue = cue?.trim();
@@ -2255,8 +2569,8 @@ export default function NavigationScreen() {
     route,
     routeError,
     speakNavigationCue,
+    spokenRouteGuidanceText,
     turnGeofenceMeters,
-    upcomingTurnText,
     visionGuidance?.spokenText,
     voiceInputError,
   ]);
@@ -2319,7 +2633,7 @@ export default function NavigationScreen() {
 
     appendNavigationFeed({
       body: joinNavigationSentences([
-        upcomingTurnText || copy.routeReady,
+        (isBlindMode ? spokenRouteGuidanceText : upcomingTurnText) || copy.routeReady,
         distanceToStep !== null ? `${copy.nextTurnLabel}: ${nextTurnDistanceText}` : null,
       ]),
       dedupeKey: `step:${route.dest_lat}:${route.dest_lng}:${Math.round(route.total_distance)}:${currentStepIndex}`,
@@ -2333,11 +2647,13 @@ export default function NavigationScreen() {
     copy.routeReady,
     currentStepIndex,
     distanceToStep,
+    isBlindMode,
     lowVisionTurnIcon,
     lowVisionUiCopy.routeUpdatedTitle,
     nextStep,
     nextTurnDistanceText,
     route,
+    spokenRouteGuidanceText,
     upcomingTurnText,
   ]);
 

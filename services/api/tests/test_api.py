@@ -1672,6 +1672,9 @@ async def test_ai_expiry_expired_creates_emergency_priority_assistant_alert(
             "source": "hybrid",
             "spoken_message": "This product is expired. Do not use it.",
             "status": "expired",
+            "risk_level": "EXPIRED",
+            "vibration_mode": "continuous",
+            "assistant_alert_required": True,
         }
 
     monkeypatch.setattr("app.api.websocket.broadcast_to_user", fake_broadcast)
@@ -1757,7 +1760,7 @@ async def test_ai_expiry_warning_creates_standard_assistant_alert(
             "retry_hint": None,
             "language": language,
             "source": "hybrid",
-            "spoken_message": "Warning. Only 3 days remain before expiration.",
+            "spoken_message": "Warning. Only 3 days remaining before expiration.",
             "status": "warning",
             "risk_level": "WARNING",
             "vibration_mode": "warning_pulse",
@@ -1840,6 +1843,9 @@ async def test_ai_expiry_suppresses_duplicate_assistant_alerts(
             "source": "hybrid",
             "spoken_message": "This product is expired. Do not use it.",
             "status": "expired",
+            "risk_level": "EXPIRED",
+            "vibration_mode": "continuous",
+            "assistant_alert_required": True,
         }
 
     monkeypatch.setattr("app.api.websocket.broadcast_to_user", fake_broadcast)
@@ -2302,14 +2308,17 @@ async def test_ai_expiry_realtime_skips_media_persistence(
             "retry_hint": None,
             "language": language,
             "source": "ocr",
-            "spoken_message": "This product is safe. 14 days remain before expiration.",
+            "spoken_message": "This product is safe. 14 days remaining before expiration.",
             "status": "safe",
+            "risk_level": "SAFE",
+            "vibration_mode": "none",
+            "assistant_alert_required": False,
         }
 
     monkeypatch.setattr("app.api.ai._save_media", fake_save_media)
     monkeypatch.setattr("app.services.ai_expiry.expiry_service.detect_expiry", fake_detect_expiry)
 
-    blind_headers, _ = await _register_paired_emergency_users(client, "expiry-realtime")
+    blind_headers, assistant_headers = await _register_paired_emergency_users(client, "expiry-realtime")
 
     response = await client.post(
         "/ai/expiry",
@@ -2322,8 +2331,93 @@ async def test_ai_expiry_realtime_skips_media_persistence(
     assert payload["result"]["status"] == "safe"
     assert payload["result"]["risk_level"] == "SAFE"
     assert payload["result"]["vibration_mode"] == "none"
+    assert payload["result"]["assistant_alert_required"] is False
+    assert payload["result"]["assistant_alert_sent"] is False
     assert saved_media_calls == []
     assert detect_modes == [{"language": "en", "mode": "realtime"}]
+
+    alerts = await client.get("/alerts", headers=assistant_headers)
+    assert alerts.status_code == 200
+    assert alerts.json() == []
+
+
+@pytest.mark.asyncio
+async def test_ai_expiry_realtime_retries_balanced_when_fast_pass_is_inconclusive(
+    client: AsyncClient,
+    monkeypatch,
+):
+    saved_media_calls = []
+    detect_modes = []
+
+    async def fake_save_media(*args, **kwargs):
+        saved_media_calls.append({"args": args, "kwargs": kwargs})
+        return None
+
+    async def fake_detect_expiry(image, language="en", mode="balanced"):
+        del image
+        detect_modes.append({"language": language, "mode": mode})
+        if mode == "realtime":
+            return {
+                "dates": [],
+                "best_guess": None,
+                "is_expired": None,
+                "days_remaining": None,
+                "confidence": 0.0,
+                "retry_hint": None,
+                "language": language,
+                "source": "none",
+                "spoken_message": "Sorry, I can't find a clear expiry date on this product.",
+                "status": "unknown",
+                "risk_level": "UNKNOWN",
+                "vibration_mode": "none",
+                "assistant_alert_required": False,
+            }
+
+        return {
+            "dates": ["2026-06-05"],
+            "best_guess": "2026-06-05",
+            "is_expired": False,
+            "days_remaining": 14,
+            "confidence": 0.9,
+            "retry_hint": None,
+            "language": language,
+            "source": "hybrid",
+            "spoken_message": "This product is safe. 14 days remaining before expiration.",
+            "status": "safe",
+            "risk_level": "SAFE",
+            "vibration_mode": "none",
+            "assistant_alert_required": False,
+        }
+
+    monkeypatch.setattr("app.api.ai._save_media", fake_save_media)
+    monkeypatch.setattr("app.services.ai_expiry.expiry_service.detect_expiry", fake_detect_expiry)
+
+    blind_headers, assistant_headers = await _register_paired_emergency_users(
+        client, "expiry-realtime-fallback"
+    )
+
+    response = await client.post(
+        "/ai/expiry",
+        files={"file": ("expiry.png", _build_test_png_bytes(), "image/png")},
+        data={"language": "en", "speed": "realtime"},
+        headers=blind_headers,
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["result"]["status"] == "safe"
+    assert payload["result"]["risk_level"] == "SAFE"
+    assert payload["result"]["vibration_mode"] == "none"
+    assert payload["result"]["assistant_alert_required"] is False
+    assert payload["result"]["assistant_alert_sent"] is False
+    assert saved_media_calls == []
+    assert detect_modes == [
+        {"language": "en", "mode": "realtime"},
+        {"language": "en", "mode": "balanced"},
+    ]
+
+    alerts = await client.get("/alerts", headers=assistant_headers)
+    assert alerts.status_code == 200
+    assert alerts.json() == []
 
 
 @pytest.mark.asyncio

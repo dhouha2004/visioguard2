@@ -7,9 +7,11 @@ from PIL import Image
 from app.services.ai_expiry import (
     ExpiryService,
     GeminiExpiryCandidate,
+    _build_expiry_result_payload,
     _build_spoken_message_v2,
     _normalize_text,
     _prepare_base_image,
+    build_unknown_expiry_result,
     extract_dates_from_text,
 )
 
@@ -29,6 +31,26 @@ def _best_date(text: str) -> date | None:
         return None
     results.sort(key=lambda x: (x[1], x[0]), reverse=True)
     return results[0][0]
+
+
+def test_unknown_expiry_result_omits_retry_hint():
+    result = build_unknown_expiry_result("fr")
+
+    assert result["status"] == "unknown"
+    assert result["retry_hint"] is None
+
+
+def test_low_confidence_expiry_result_omits_retry_hint():
+    result = _build_expiry_result_payload(
+        "en",
+        date(2027, 5, 31),
+        0.42,
+        "ocr",
+        ["2027-05-31"],
+    )
+
+    assert result["best_guess"] == "2027-05-31"
+    assert result["retry_hint"] is None
 
 
 # ── French formats ───────────────────────────────────────────────────────────
@@ -264,7 +286,7 @@ class TestEdgeCases:
 class TestSpokenMessages:
     def test_safe_message_is_short_and_days_first(self):
         message = _build_spoken_message_v2("en", date(2026, 6, 5), 12)
-        assert message == "This product is safe. 12 days remain before expiration."
+        assert message == "This product is safe. 12 days remaining before expiration."
 
     def test_french_safe_message_uses_valid_not_danger(self):
         message = _build_spoken_message_v2("fr", date(2026, 6, 5), 12)
@@ -273,11 +295,15 @@ class TestSpokenMessages:
 
     def test_warning_message_is_short_and_direct(self):
         message = _build_spoken_message_v2("en", date(2026, 6, 5), 2)
-        assert message == "Warning. Only 2 days remain before expiration."
+        assert message == "Warning. Only 2 days remaining before expiration."
+
+    def test_expires_today_message_is_warning(self):
+        message = _build_spoken_message_v2("en", date(2026, 6, 5), 0)
+        assert message == "Warning. This product expires today."
 
     def test_ten_days_remaining_is_still_safe(self):
         message = _build_spoken_message_v2("en", date(2026, 6, 5), 10)
-        assert message == "This product is safe. 10 days remain before expiration."
+        assert message == "This product is safe. 10 days remaining before expiration."
 
     def test_expired_message_is_direct_and_blocking(self):
         message = _build_spoken_message_v2("en", date(2026, 6, 5), -1)
@@ -414,6 +440,38 @@ async def test_detect_expiry_realtime_skips_heavy_preprocess_when_quick_match(mo
 
     image = Image.new("RGB", (4032, 3024), color="white")
     result = await ExpiryService().detect_expiry(image, "en", mode="realtime")
+
+    assert result["best_guess"] == "2027-05-31"
+    assert result["source"] == "ocr"
+
+
+@pytest.mark.asyncio
+async def test_detect_expiry_balanced_uses_zoom_crop_when_product_is_far(monkeypatch):
+    async def fake_ocr_extract_text(image, language="en"):
+        del language
+        if image.getpixel((0, 0)) == (255, 0, 0):
+            return "EXP 05/2027"
+        return ""
+
+    async def fail_gemini(image):
+        del image
+        raise AssertionError("balanced expiry detection should not call Gemini when a zoom crop already found the date")
+
+    zoom_crop = Image.new("RGB", (960, 640), color=(255, 0, 0))
+
+    monkeypatch.setattr("app.services.ai_expiry._ocr_extract_text", fake_ocr_extract_text)
+    monkeypatch.setattr(
+        "app.services.ai_expiry._preprocess_image",
+        lambda image, target_dimension=960: image,
+    )
+    monkeypatch.setattr(
+        "app.services.ai_expiry._build_zoom_crop_variants",
+        lambda image, target_dimension=960: [zoom_crop],
+    )
+    monkeypatch.setattr("app.services.ai_expiry._analyze_with_gemini_fallback", fail_gemini)
+
+    image = Image.new("RGB", (4032, 3024), color="white")
+    result = await ExpiryService().detect_expiry(image, "en", mode="balanced")
 
     assert result["best_guess"] == "2027-05-31"
     assert result["source"] == "ocr"

@@ -70,6 +70,7 @@ type NavigationVisionCopy = {
   then: string;
   vehicleAhead: string;
   wallAhead: string;
+  warningPrefix: string;
 };
 
 type DirectionBias = 'center' | 'left' | 'right' | 'unknown';
@@ -106,10 +107,11 @@ const VISION_COPY: Record<AppLanguage, NavigationVisionCopy> = {
     stairsAhead: 'Stairs ahead',
     straightAhead: 'Straight ahead',
     stopAndWait: 'Stop and wait',
-    stopDangerDetected: 'Stop, danger detected',
+    stopDangerDetected: '\u062a\u0645 \u0627\u0643\u062a\u0634\u0627\u0641 \u062e\u0637\u0631. \u062a\u0648\u0642\u0641 \u0641\u0648\u0631\u0627',
     then: 'Then',
     vehicleAhead: 'Vehicle ahead',
     wallAhead: 'Wall ahead',
+    warningPrefix: '\u062a\u062d\u0630\u064a\u0631',
   },
   en: {
     aiEyesActive: 'AI vision ready',
@@ -142,10 +144,11 @@ const VISION_COPY: Record<AppLanguage, NavigationVisionCopy> = {
     stairsAhead: 'Stairs ahead',
     straightAhead: 'Straight ahead',
     stopAndWait: 'Stop and wait',
-    stopDangerDetected: 'Stop, danger detected',
+    stopDangerDetected: 'Danger detected. Stop immediately',
     then: 'Then',
     vehicleAhead: 'Vehicle ahead',
     wallAhead: 'Wall ahead',
+    warningPrefix: 'Warning',
   },
   fr: {
     aiEyesActive: 'Vision IA prete',
@@ -178,10 +181,11 @@ const VISION_COPY: Record<AppLanguage, NavigationVisionCopy> = {
     stairsAhead: 'Escaliers devant',
     straightAhead: 'Droit devant',
     stopAndWait: 'Arretez-vous et attendez',
-    stopDangerDetected: 'Arretez, danger detecte',
+    stopDangerDetected: 'Danger detecte. Arretez-vous immediatement',
     then: 'Puis',
     vehicleAhead: 'Vehicule devant',
     wallAhead: 'Mur devant',
+    warningPrefix: 'Attention',
   },
 };
 
@@ -232,17 +236,41 @@ const MOVING_DANGER_KEYWORDS = ['moving', 'approaching', 'coming', 'fast'];
 const CROSSWALK_KEYWORDS = ['crosswalk', 'zebra', 'pedestrian crossing', 'crossing'];
 const OBSTACLE_KEYWORDS = ['obstacle', 'pole', 'cable', 'wire', 'trash', 'cone', 'block'];
 const BLOCKING_PATH_KEYWORDS = [
-  'blocked',
   'blocked path',
-  'blocking',
   'blocking path',
+  'blocking the path',
+  'blocking part of the path',
+  'blocking the center path',
+  'partially blocked',
+  'fully blocked',
+  'completely blocked',
   'in the way',
   'in the path',
   'no clear path',
   'path blocked',
-  'collision',
+  'walking corridor blocked',
+  'walking corridor',
+  'walking lane blocked',
+  'extends into the walking corridor',
+  'narrows the path',
+  'narrowed path',
+  'narrow passage',
+];
+const COLLISION_RISK_KEYWORDS = [
   'collision risk',
-  'walking path',
+  'risk of collision',
+  'could collide',
+  'collision ahead',
+  'approaching',
+  'approach',
+  'coming toward',
+  'coming towards',
+  'moving toward',
+  'moving towards',
+  'reversing',
+  'crossing the path',
+  'fast pedestrian',
+  'fast moving',
 ];
 const CLEAR_PATH_KEYWORDS = ['clear path', 'path is clear', 'open path', 'walkway clear'];
 const DANGEROUS_OBJECT_KEYWORDS = [
@@ -255,6 +283,47 @@ const DANGEROUS_OBJECT_KEYWORDS = [
   'tool',
   'electric',
   'exposed wire',
+];
+const HIGH_DANGER_KEYWORDS = [
+  'danger detected',
+  'fire',
+  'smoke',
+  'flame',
+  'burning',
+  'large hole',
+  'big hole',
+  'deep hole',
+  'drop off',
+  'drop-off',
+  'fall risk',
+  'open stair edge',
+  'open stairwell',
+  'major obstacle',
+  'large obstacle',
+  'major blockage',
+  'major hazard',
+  'immediate danger',
+];
+const FALL_RISK_KEYWORDS = [
+  'fall risk',
+  'drop off',
+  'drop-off',
+  'open stair edge',
+  'open stairwell',
+  'descending',
+  'edge',
+  'hole',
+  'pit',
+  'trench',
+];
+const MAJOR_OBSTACLE_KEYWORDS = [
+  'major obstacle',
+  'large obstacle',
+  'major blockage',
+  'fully blocked',
+  'completely blocked',
+  'large hole',
+  'deep hole',
 ];
 const GENERIC_CONTEXT_OBJECT_KEYWORDS = [
   'bag',
@@ -358,6 +427,15 @@ function isEntryInWalkingPath(
   entry: VisionEnvironmentEntity | VisionEnvironmentHazard | null | undefined
 ): boolean {
   return isWalkingPathCue(getEntryCueText(entry));
+}
+
+function isLikelyMovingCollisionThreat(
+  entry: VisionEnvironmentEntity | VisionEnvironmentHazard | null | undefined
+): boolean {
+  return includesAny(
+    normalizeText(getEntryCueText(entry)),
+    [...MOVING_DANGER_KEYWORDS, ...COLLISION_RISK_KEYWORDS]
+  );
 }
 
 function getRiskLevelFromRank(rank: number): EnvironmentRiskLevel {
@@ -669,6 +747,30 @@ function createCueSourceFromHazard(entry: VisionEnvironmentHazard | null): Guida
   };
 }
 
+function buildCueSourceContextText(source: GuidanceCueSource | null): string {
+  if (!source) {
+    return '';
+  }
+
+  return [source.label, source.position, source.distance].filter(Boolean).join(' ');
+}
+
+function isCueSourceInWalkingPath(source: GuidanceCueSource | null): boolean {
+  return source ? isWalkingPathCue(buildCueSourceContextText(source)) : false;
+}
+
+function isCueSourceImmediate(source: GuidanceCueSource | null): boolean {
+  return source ? isImmediatePathDescriptor(buildCueSourceContextText(source)) : false;
+}
+
+function getCueSourceBias(source: GuidanceCueSource | null): DirectionBias {
+  if (!source) {
+    return 'unknown';
+  }
+
+  return getDirectionBias([source.position, source.distance].filter(Boolean).join(' '));
+}
+
 function findPrimaryObjectCueSource(
   result: VisionEnvironmentAnalysisResult
 ): GuidanceCueSource | null {
@@ -872,6 +974,167 @@ type GuidanceTemplate = {
   bias: DirectionBias;
 };
 
+type NavigationRiskContext = {
+  collisionRisk: boolean;
+  explicitHazardRisk: boolean;
+  fallRisk: boolean;
+  highDanger: boolean;
+  majorObstacle: boolean;
+  pathBlocked: boolean;
+  source: GuidanceCueSource | null;
+  sourceImmediate: boolean;
+  sourceInWalkingPath: boolean;
+  sourceSideOnly: boolean;
+};
+
+function buildNavigationRiskContext(
+  result: VisionEnvironmentAnalysisResult,
+  alertType: string,
+  pathBlocked: boolean
+): NavigationRiskContext {
+  const normalizedContext = buildResultContextText(result);
+  const source = findSpecificCueSource(result, alertType);
+  const sourceBias = getCueSourceBias(source);
+  const sourceInWalkingPath = isCueSourceInWalkingPath(source);
+  const sourceImmediate = isCueSourceImmediate(source);
+  const collisionRisk = includesAny(normalizedContext, COLLISION_RISK_KEYWORDS);
+  const highDanger = includesAny(normalizedContext, HIGH_DANGER_KEYWORDS);
+  const fallRisk = includesAny(normalizedContext, FALL_RISK_KEYWORDS);
+  const majorObstacle = includesAny(normalizedContext, MAJOR_OBSTACLE_KEYWORDS);
+  const explicitHazardRisk = result.hazards.some((hazard) => getRiskRank(hazard.severity) >= 2);
+  const sourceSideOnly =
+    (sourceBias === 'left' || sourceBias === 'right') &&
+    !sourceInWalkingPath &&
+    !sourceImmediate &&
+    !pathBlocked &&
+    !collisionRisk;
+
+  return {
+    collisionRisk,
+    explicitHazardRisk,
+    fallRisk,
+    highDanger,
+    majorObstacle,
+    pathBlocked,
+    source,
+    sourceImmediate,
+    sourceInWalkingPath,
+    sourceSideOnly,
+  };
+}
+
+function resolveEffectiveRiskRank(
+  alertType: string,
+  detectedRiskRank: number,
+  riskContext: NavigationRiskContext
+): number {
+  switch (alertType) {
+    case 'fire':
+    case 'moving_danger':
+      return Math.max(detectedRiskRank, 3);
+    case 'vehicle':
+      if (riskContext.collisionRisk || riskContext.highDanger) {
+        return Math.max(detectedRiskRank, 3);
+      }
+      if (
+        riskContext.pathBlocked ||
+        riskContext.sourceInWalkingPath ||
+        (detectedRiskRank >= 2 &&
+          riskContext.explicitHazardRisk &&
+          !riskContext.sourceSideOnly &&
+          (riskContext.sourceImmediate || riskContext.sourceInWalkingPath))
+      ) {
+        return Math.max(detectedRiskRank, 2);
+      }
+      return 0;
+    case 'stairs':
+      if (
+        riskContext.fallRisk &&
+        (riskContext.pathBlocked ||
+          riskContext.sourceInWalkingPath ||
+          riskContext.sourceImmediate ||
+          detectedRiskRank >= 3)
+      ) {
+        return Math.max(detectedRiskRank, 3);
+      }
+      if (
+        riskContext.pathBlocked ||
+        riskContext.sourceInWalkingPath ||
+        (detectedRiskRank >= 2 &&
+          !riskContext.sourceSideOnly &&
+          (riskContext.sourceImmediate || riskContext.explicitHazardRisk))
+      ) {
+        return Math.max(detectedRiskRank, 2);
+      }
+      return 0;
+    case 'hole':
+      if (
+        riskContext.pathBlocked ||
+        riskContext.sourceInWalkingPath ||
+        riskContext.fallRisk ||
+        riskContext.highDanger ||
+        detectedRiskRank >= 3
+      ) {
+        return Math.max(detectedRiskRank, 3);
+      }
+      return 0;
+    case 'dangerous_object':
+      if (
+        riskContext.pathBlocked ||
+        riskContext.sourceInWalkingPath ||
+        riskContext.sourceImmediate ||
+        riskContext.highDanger
+      ) {
+        return riskContext.highDanger ? Math.max(detectedRiskRank, 3) : Math.max(detectedRiskRank, 2);
+      }
+      return 0;
+    case 'construction':
+    case 'wall':
+    case 'sidewalk':
+    case 'person':
+    case 'obstacle':
+      if (
+        riskContext.collisionRisk ||
+        riskContext.pathBlocked ||
+        riskContext.sourceInWalkingPath
+      ) {
+        return riskContext.highDanger || riskContext.majorObstacle
+          ? Math.max(detectedRiskRank, 3)
+          : Math.max(detectedRiskRank, 2);
+      }
+      if (
+        detectedRiskRank >= 2 &&
+        riskContext.explicitHazardRisk &&
+        !riskContext.sourceSideOnly &&
+        (riskContext.sourceImmediate || riskContext.highDanger)
+      ) {
+        return riskContext.highDanger || riskContext.majorObstacle
+          ? Math.max(detectedRiskRank, 3)
+          : Math.max(detectedRiskRank, 2);
+      }
+      return 0;
+    case 'danger':
+      if (
+        riskContext.collisionRisk ||
+        riskContext.pathBlocked ||
+        riskContext.highDanger ||
+        riskContext.explicitHazardRisk
+      ) {
+        return riskContext.highDanger || detectedRiskRank >= 3
+          ? Math.max(detectedRiskRank, 3)
+          : Math.max(detectedRiskRank, 2);
+      }
+      return 0;
+    case 'crosswalk':
+    case 'clear':
+      return 0;
+    default:
+      return detectedRiskRank >= 2 && (riskContext.pathBlocked || riskContext.explicitHazardRisk)
+        ? Math.max(detectedRiskRank, 2)
+        : 0;
+  }
+}
+
 function resolveGuidanceTemplate(
   result: VisionEnvironmentAnalysisResult,
   copy: NavigationVisionCopy
@@ -892,19 +1155,17 @@ function resolveGuidanceTemplate(
     };
   }
 
-  if (findCrosswalk(result)) {
-    return {
-      alertType: 'crosswalk',
-      baseCue: copy.crosswalkAhead,
-      bias: obstacleBias,
-    };
-  }
-
   const vehicleHazard =
     findFirstMatchingHazard(result.hazards, VEHICLE_KEYWORDS) ||
     findFirstMatchingEntity(result.obstacles, VEHICLE_KEYWORDS) ||
     findFirstMatchingEntity(result.objects, VEHICLE_KEYWORDS);
-  if (vehicleHazard && (pathBlocked || detectedRiskRank >= 2 || isEntryInWalkingPath(vehicleHazard))) {
+  if (
+    vehicleHazard &&
+    (
+      isLikelyMovingCollisionThreat(vehicleHazard) ||
+      (detectedRiskRank >= 3 && (pathBlocked || isEntryInWalkingPath(vehicleHazard)))
+    )
+  ) {
     return {
       alertType: 'vehicle',
       baseCue: copy.vehicleAhead,
@@ -1016,6 +1277,14 @@ function resolveGuidanceTemplate(
     };
   }
 
+  if (findCrosswalk(result)) {
+    return {
+      alertType: 'crosswalk',
+      baseCue: copy.crosswalkAhead,
+      bias: obstacleBias,
+    };
+  }
+
   if (detectedRiskRank >= 3) {
     return {
       alertType: 'danger',
@@ -1059,28 +1328,8 @@ export function buildNavigationVisionGuidance(
   const recentlyDangerous = options.routeContext?.recentlyDangerous ?? false;
   const { alertType, baseCue, bias } = resolveGuidanceTemplate(result, copy);
   const pathBlocked = isPathBlocked(result);
-  let effectiveRiskRank = detectedRiskRank >= 2 ? detectedRiskRank : 0;
-
-  if (pathBlocked && effectiveRiskRank < 2 && alertType !== 'clear') {
-    effectiveRiskRank = 2;
-  }
-
-  if (
-    (alertType === 'fire' ||
-      alertType === 'moving_danger' ||
-      alertType === 'hole') &&
-    effectiveRiskRank < 3
-  ) {
-    effectiveRiskRank = 3;
-  }
-
-  if (alertType === 'vehicle' && detectedRiskRank >= 3 && effectiveRiskRank < 3) {
-    effectiveRiskRank = 3;
-  }
-
-  if (alertType === 'stairs' && effectiveRiskRank < 2) {
-    effectiveRiskRank = 2;
-  }
+  const riskContext = buildNavigationRiskContext(result, alertType, pathBlocked);
+  const effectiveRiskRank = resolveEffectiveRiskRank(alertType, detectedRiskRank, riskContext);
 
   const movementCue = getMovementCue(bias, effectiveRiskRank, copy);
   const protectionCue = getProtectionCue(
@@ -1100,6 +1349,7 @@ export function buildNavigationVisionGuidance(
           riskLevel: normalizedRiskLevel,
         })
       : '';
+  const recommendedActionCue = result.recommendedAction.trim();
   const severity: NavigationDangerSeverity =
     effectiveRiskRank >= 3
       ? 'high'
@@ -1109,7 +1359,13 @@ export function buildNavigationVisionGuidance(
   const positionCue = getPositionCue(bias, alertType, copy);
   const severityCue = buildSeverityCue(severity, copy);
   const specificSceneCue = buildSpecificSceneCue(result, alertType, copy);
-  const actionCue = severity === 'clear' ? null : protectionCue ?? movementCue;
+  const actionCue =
+    severity === 'clear'
+      ? null
+      : recommendedActionCue &&
+          (protectionCue === copy.doNotContinueForward || protectionCue === null)
+        ? recommendedActionCue
+        : protectionCue ?? movementCue ?? recommendedActionCue;
 
   let headline = specificSceneCue || baseCue;
   if (effectiveRiskRank >= 3) {
@@ -1133,6 +1389,7 @@ export function buildNavigationVisionGuidance(
         ])
       : severity === 'medium'
       ? joinSentences([
+          copy.warningPrefix,
           headline,
           repeatedBaseCue ? null : baseCue,
           repeatedPositionCue ? null : positionCue,

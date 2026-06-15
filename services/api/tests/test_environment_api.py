@@ -1,3 +1,4 @@
+import asyncio
 from io import BytesIO
 
 import pytest
@@ -125,6 +126,188 @@ async def test_environment_service_retries_invalid_response_once(monkeypatch):
     assert result["spoken_alert"] == "Clear path ahead"
     assert result["risk_level"] == "none"
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_environment_service_realtime_returns_local_fallback_after_short_gemini_hold(
+    monkeypatch,
+):
+    async def slow_generate_environment_payload(
+        image_bytes,
+        *,
+        language,
+        user_profile,
+        attempt,
+        model_name,
+    ):
+        del image_bytes, language, user_profile, attempt, model_name
+        await asyncio.sleep(10)
+        return None
+
+    async def fast_local_fallback(image, *, language):
+        del image
+        assert language == "en"
+        return {
+            "confidence": 0.64,
+            "summary": "Local path is clear",
+            "spoken_alert": "Local path is clear",
+            "risk_level": "low",
+            "recommended_action": "Keep moving carefully",
+            "objects": [{"name": "door", "position": "ahead", "distance": "near"}],
+            "obstacles": [],
+            "hazards": [],
+        }
+
+    monkeypatch.setattr("app.services.ai_environment._is_gemini_available", lambda: True)
+    monkeypatch.setattr(
+        "app.services.ai_environment._generate_environment_payload",
+        slow_generate_environment_payload,
+    )
+    monkeypatch.setattr(
+        "app.services.ai_environment._build_local_fallback",
+        fast_local_fallback,
+    )
+
+    image = Image.new("RGB", (64, 64), color="white")
+    result = await asyncio.wait_for(
+        EnvironmentAnalysisService().analyze_environment(image, "en", "blind", "realtime"),
+        timeout=1.2,
+    )
+
+    assert result["summary"] == "Local path is clear"
+    assert result["spoken_alert"] == "Local path is clear"
+    assert result["risk_level"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_environment_service_realtime_prefers_fast_gemini_result(monkeypatch):
+    async def fast_generate_environment_payload(
+        image_bytes,
+        *,
+        language,
+        user_profile,
+        attempt,
+        model_name,
+    ):
+        del image_bytes, language, user_profile, attempt, model_name
+        return {
+            "summary": "Door ahead",
+            "spoken_alert": "Door ahead",
+            "risk_level": "none",
+            "recommended_action": "",
+            "objects": [{"name": "door", "position": "ahead", "distance": "near"}],
+            "obstacles": [],
+            "hazards": [],
+        }
+
+    async def slow_local_fallback(image, *, language):
+        del image, language
+        await asyncio.sleep(10)
+        return {
+            "confidence": 0.48,
+            "summary": "Local fallback should be cancelled",
+            "spoken_alert": "Local fallback should be cancelled",
+            "risk_level": "low",
+            "recommended_action": "Slow down",
+            "objects": [],
+            "obstacles": [],
+            "hazards": [],
+        }
+
+    monkeypatch.setattr("app.services.ai_environment._is_gemini_available", lambda: True)
+    monkeypatch.setattr(
+        "app.services.ai_environment._generate_environment_payload",
+        fast_generate_environment_payload,
+    )
+    monkeypatch.setattr(
+        "app.services.ai_environment._build_local_fallback",
+        slow_local_fallback,
+    )
+
+    image = Image.new("RGB", (64, 64), color="white")
+    result = await asyncio.wait_for(
+        EnvironmentAnalysisService().analyze_environment(image, "en", "blind", "realtime"),
+        timeout=0.75,
+    )
+
+    assert result["summary"] == "Door ahead"
+    assert result["spoken_alert"] == "Door ahead"
+    assert result["risk_level"] == "none"
+    assert result["objects"] == [{"name": "door", "position": "ahead", "distance": "near"}]
+
+
+@pytest.mark.asyncio
+async def test_environment_service_realtime_prefers_gemini_danger_over_fast_safe_local_fallback(
+    monkeypatch,
+):
+    async def delayed_generate_environment_payload(
+        image_bytes,
+        *,
+        language,
+        user_profile,
+        attempt,
+        model_name,
+    ):
+        del image_bytes, language, user_profile, attempt, model_name
+        await asyncio.sleep(0.2)
+        return {
+            "summary": "Scooter blocking the path ahead.",
+            "spoken_alert": "Scooter blocking the path ahead.",
+            "risk_level": "medium",
+            "recommended_action": "Move slightly left.",
+            "objects": [],
+            "obstacles": [{"name": "scooter", "position": "center ahead", "distance": "near"}],
+            "hazards": [
+                {
+                    "type": "blocked path",
+                    "severity": "medium",
+                    "position": "center ahead",
+                    "reason": "It blocks the walking corridor.",
+                }
+            ],
+        }
+
+    async def fast_safe_local_fallback(image, *, language):
+        del image
+        assert language == "en"
+        return {
+            "confidence": 0.61,
+            "summary": "Wall on your right. Corridor ahead.",
+            "spoken_alert": "Wall on your right. Corridor ahead.",
+            "risk_level": "low",
+            "recommended_action": "",
+            "objects": [{"name": "wall", "position": "right side", "distance": "near"}],
+            "obstacles": [],
+            "hazards": [],
+        }
+
+    monkeypatch.setattr("app.services.ai_environment._is_gemini_available", lambda: True)
+    monkeypatch.setattr(
+        "app.services.ai_environment._generate_environment_payload",
+        delayed_generate_environment_payload,
+    )
+    monkeypatch.setattr(
+        "app.services.ai_environment._build_local_fallback",
+        fast_safe_local_fallback,
+    )
+
+    image = Image.new("RGB", (64, 64), color="white")
+    result = await asyncio.wait_for(
+        EnvironmentAnalysisService().analyze_environment(image, "en", "blind", "realtime"),
+        timeout=1.2,
+    )
+
+    assert result["summary"] == "Scooter blocking the path ahead."
+    assert result["spoken_alert"] == "Scooter blocking the path ahead."
+    assert result["risk_level"] == "medium"
+    assert result["hazards"] == [
+        {
+            "type": "blocked path",
+            "severity": "medium",
+            "position": "center ahead",
+            "reason": "It blocks the walking corridor.",
+        }
+    ]
 
 
 @pytest.mark.asyncio

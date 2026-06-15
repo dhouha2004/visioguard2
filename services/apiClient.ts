@@ -231,18 +231,28 @@ function getDevApiDiagnostics(): ApiBaseUrlDiagnostics {
   };
 }
 
+function resolveConfiguredApiUrlDiagnostics(configuredApiUrl: string): ApiBaseUrlDiagnostics {
+  const devDiagnostics = __DEV__ ? getDevApiDiagnostics() : null;
+  const candidateBaseUrls = dedupeBaseUrls([
+    configuredApiUrl,
+    ...(devDiagnostics?.candidateBaseUrls ?? []),
+  ]);
+
+  return {
+    source: 'env',
+    baseUrl: candidateBaseUrls[0] ?? configuredApiUrl,
+    candidateBaseUrls: candidateBaseUrls.length ? candidateBaseUrls : [configuredApiUrl],
+    configuredApiUrl,
+    expoDevHost: devDiagnostics?.expoDevHost ?? null,
+    platform: Platform.OS,
+    isDev: __DEV__,
+  };
+}
+
 function resolveApiBaseUrl(): ApiBaseUrlDiagnostics {
   const configuredApiUrl = getConfiguredApiUrl();
   if (configuredApiUrl) {
-    return {
-      source: 'env',
-      baseUrl: configuredApiUrl,
-      candidateBaseUrls: [configuredApiUrl],
-      configuredApiUrl,
-      expoDevHost: null,
-      platform: Platform.OS,
-      isDev: __DEV__,
-    };
+    return resolveConfiguredApiUrlDiagnostics(configuredApiUrl);
   }
 
   if (__DEV__) {

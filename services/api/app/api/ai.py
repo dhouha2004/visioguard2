@@ -74,6 +74,7 @@ from app.services.ocr_text_filter import finalize_ocr_text
 router = APIRouter(tags=["ai"])
 logger = logging.getLogger(__name__)
 OCR_LOW_CONFIDENCE_THRESHOLD = 0.35
+EXPIRY_LOW_CONFIDENCE_THRESHOLD = 0.74
 
 
 def _safe_console_log(message: str) -> None:
@@ -176,10 +177,29 @@ def _get_ocr_confidence(raw: dict) -> float:
         return 0.0
 
 
+def _get_expiry_confidence(raw: dict) -> float:
+    try:
+        return max(0.0, min(float(raw.get("confidence", 0.0) or 0.0), 1.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _should_retry_balanced_ocr(*, speed: str, raw: dict, filtered_text: str) -> bool:
     if speed != "realtime":
         return False
     return not filtered_text.strip() or _get_ocr_confidence(raw) < OCR_LOW_CONFIDENCE_THRESHOLD
+
+
+def _should_retry_balanced_expiry(*, speed: str, raw: dict) -> bool:
+    if speed != "realtime":
+        return False
+
+    best_guess = str(raw.get("best_guess") or "").strip()
+    status = str(raw.get("status") or "unknown").strip().lower()
+    if not best_guess or status == "unknown":
+        return True
+
+    return _get_expiry_confidence(raw) < EXPIRY_LOW_CONFIDENCE_THRESHOLD
 
 
 def _should_try_gemini_ocr_fallback(*, raw: dict, filtered_text: str) -> bool:
@@ -341,7 +361,7 @@ def _build_expiry_assistant_alert_message(raw: dict) -> str:
 
     if status == "warning" and isinstance(days_remaining, int):
         return (
-            f"Food safety alert: only {days_remaining} days remain before expiration. "
+            f"Food safety alert: only {days_remaining} days remaining before expiration. "
             f"Expiry date: {expiry_date_iso}."
         )
 
@@ -800,6 +820,14 @@ async def expiry_endpoint(
 
         image = _load_image(file_bytes)
         raw = await expiry_service.detect_expiry(image, language, mode=expiry_speed)
+        if _should_retry_balanced_expiry(speed=expiry_speed, raw=raw):
+            logger.info(
+                "Expiry realtime fast path was inconclusive; retrying balanced mode. language=%s confidence=%.3f status=%s",
+                language,
+                _get_expiry_confidence(raw),
+                str(raw.get("status") or "unknown").strip().lower(),
+            )
+            raw = await expiry_service.detect_expiry(image, language, mode="balanced")
         assistant_alert_sent = False
         assistant_alert_status = "not_requested"
         assistant_alert_message = None

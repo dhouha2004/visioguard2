@@ -334,6 +334,120 @@ async def test_navigation_route_falls_back_to_osrm_when_mapbox_times_out(
 
 
 @pytest.mark.asyncio
+async def test_navigation_route_retries_transient_osrm_timeout(client: AsyncClient, monkeypatch):
+    attempts = {"osrm": 0}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            del args, kwargs
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            del exc_type, exc, tb
+
+        async def get(self, url, params=None, headers=None):
+            del params, headers
+
+            if "nominatim.openstreetmap.org" in url:
+                return MockResponse(
+                    [
+                        {
+                            "lat": "38.5",
+                            "lon": "-120.2",
+                            "display_name": "Destination Ave, Test City",
+                        }
+                    ],
+                    url=url,
+                )
+
+            if "router.project-osrm.org" in url:
+                attempts["osrm"] += 1
+                if attempts["osrm"] == 1:
+                    raise httpx.TimeoutException("osrm timeout")
+
+                return MockResponse(
+                    {
+                        "code": "Ok",
+                        "routes": [
+                            {
+                                "distance": 1500,
+                                "duration": 500,
+                                "geometry": {
+                                    "coordinates": [
+                                        [-120.0, 38.0],
+                                        [-120.0, 38.1],
+                                        [-120.2, 38.5],
+                                    ]
+                                },
+                                "legs": [
+                                    {
+                                        "steps": [
+                                            {
+                                                "distance": 400,
+                                                "duration": 120,
+                                                "name": "1st Ave",
+                                                "maneuver": {
+                                                    "location": [-120.0, 38.0],
+                                                    "type": "depart",
+                                                    "modifier": "straight",
+                                                    "bearing_after": 0,
+                                                },
+                                            },
+                                            {
+                                                "distance": 1100,
+                                                "duration": 380,
+                                                "name": "Main St",
+                                                "maneuver": {
+                                                    "location": [-120.0, 38.1],
+                                                    "type": "turn",
+                                                    "modifier": "right",
+                                                    "bearing_after": 90,
+                                                },
+                                            },
+                                        ]
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    url=url,
+                )
+
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(
+        "app.api.navigation.get_settings",
+        lambda: SimpleNamespace(
+            NAVIGATION_PROVIDER="osrm",
+            MAPBOX_ACCESS_TOKEN="",
+            NAVIGATION_OSRM_BASE_URL="https://router.project-osrm.org",
+        ),
+    )
+    monkeypatch.setattr("app.api.navigation.httpx.AsyncClient", FakeAsyncClient)
+
+    headers = await register_and_authenticate(client, "nav-retry@example.com")
+    response = await client.post(
+        "/navigation/route",
+        json={
+            "origin_lat": 38.0,
+            "origin_lng": -120.0,
+            "destination": "Destination Ave",
+            "language": "en",
+            "travel_mode": "walking",
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["provider"] == "osrm"
+    assert payload["steps"][-1]["maneuver_type"] == "arrive"
+    assert attempts["osrm"] == 2
+
+
+@pytest.mark.asyncio
 async def test_navigation_danger_alert_dispatches_assistant_notification(
     client: AsyncClient, monkeypatch
 ):

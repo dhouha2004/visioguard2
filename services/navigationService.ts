@@ -1,6 +1,8 @@
-import { api } from '@/services/apiClient';
+import { api, isApiRequestError } from '@/services/apiClient';
 import { isSupportedLanguage } from '@/i18n/translations';
 import type { AppLanguage } from '@/stores/settingsStore';
+import * as Location from 'expo-location';
+import { Platform } from 'react-native';
 
 export type NavigationPoint = {
   lat: number;
@@ -38,6 +40,12 @@ export type NavigationRouteRequest = {
 };
 
 const CONTINUE_STEP_TYPES = new Set(['continue', 'depart', 'new name', 'notification']);
+const RETRIABLE_ROUTE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const BACKEND_ROUTE_RETRY_ATTEMPTS = 2;
+const BACKEND_ROUTE_RETRY_DELAY_MS = 650;
+const PUBLIC_ROUTE_RETRY_ATTEMPTS = 2;
+const PUBLIC_ROUTE_RETRY_DELAY_MS = 500;
+const PUBLIC_ROUTE_REQUEST_TIMEOUT_MS = 12000;
 
 const NAVIGATION_COPY = {
   en: {
@@ -47,6 +55,8 @@ const NAVIGATION_COPY = {
     cameraLabel: 'Camera',
     cameraPermissionBody: 'Camera access is required to keep the live preview active during navigation.',
     continueStraight: 'Continue straight.',
+    destinationAhead: 'Continue straight to your destination',
+    destinationAheadNow: 'Your destination is right ahead.',
     destinationNotFound: 'Destination not found.',
     destinationLabel: 'Destination',
     destinationPlaceholder: 'Where do you want to go?',
@@ -93,6 +103,8 @@ const NAVIGATION_COPY = {
     cameraLabel: 'Camera',
     cameraPermissionBody: 'L acces camera est necessaire pour garder l apercu en direct pendant la navigation.',
     continueStraight: 'Continuez tout droit.',
+    destinationAhead: 'Continuez tout droit jusqu a votre destination',
+    destinationAheadNow: 'Votre destination est juste devant.',
     destinationNotFound: 'Destination introuvable.',
     destinationLabel: 'Destination',
     destinationPlaceholder: 'Ou voulez-vous aller ?',
@@ -194,6 +206,131 @@ type NormalizedTurn =
 
 function safeNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetriableRouteError(error: unknown): boolean {
+  if (isApiRequestError(error) && RETRIABLE_ROUTE_STATUS_CODES.has(error.status)) {
+    return true;
+  }
+
+  if (!(error instanceof Error)) {
+    return false;
+  }
+
+  const message = error.message.toLowerCase();
+  return (
+    message.includes('timed out') ||
+    message.includes('unable to reach the backend') ||
+    message.includes('network request failed') ||
+    message.includes('failed to fetch') ||
+    message.includes('fetch failed') ||
+    message.includes('load failed') ||
+    message.includes('network error')
+  );
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      throw new Error('Route request timed out.');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function buildPublicRoutingHeaders(language: AppLanguage | undefined): HeadersInit {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'Accept-Language': language ?? 'en',
+  };
+
+  if (Platform.OS !== 'web') {
+    headers['User-Agent'] = 'VisioGuard/1.0';
+  }
+
+  return headers;
+}
+
+async function fetchJsonWithRetry<TResponse>(
+  url: string,
+  init: RequestInit,
+  options?: {
+    timeoutMs?: number;
+  }
+): Promise<TResponse> {
+  let lastError: unknown = null;
+  const timeoutMs = options?.timeoutMs ?? PUBLIC_ROUTE_REQUEST_TIMEOUT_MS;
+
+  for (let attempt = 0; attempt < PUBLIC_ROUTE_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetchWithTimeout(url, init, timeoutMs);
+      if (!response.ok) {
+        const error = new Error(
+          response.status === 404
+            ? 'Destination not found.'
+            : `Route request failed with status ${response.status}.`
+        );
+        if (
+          RETRIABLE_ROUTE_STATUS_CODES.has(response.status) &&
+          attempt < PUBLIC_ROUTE_RETRY_ATTEMPTS - 1
+        ) {
+          lastError = error;
+          await delay(PUBLIC_ROUTE_RETRY_DELAY_MS * (attempt + 1));
+          continue;
+        }
+        throw error;
+      }
+
+      return (await response.json()) as TResponse;
+    } catch (error) {
+      lastError = error;
+      if (!isRetriableRouteError(error) || attempt >= PUBLIC_ROUTE_RETRY_ATTEMPTS - 1) {
+        break;
+      }
+      await delay(PUBLIC_ROUTE_RETRY_DELAY_MS * (attempt + 1));
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Route request failed.');
+}
+
+async function resolveDestinationWithDeviceGeocoder(destination: string) {
+  try {
+    const results = await Location.geocodeAsync(destination);
+    const match = results.find(
+      (candidate) =>
+        Number.isFinite(candidate.latitude) && Number.isFinite(candidate.longitude)
+    );
+    if (!match) {
+      return null;
+    }
+
+    return {
+      destinationLabel: destination,
+      latitude: match.latitude,
+      longitude: match.longitude,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function sanitizePoint(value: unknown): NavigationPoint | null {
@@ -320,7 +457,13 @@ export function getTurnInstruction(
   }
 
   if (step.maneuver_type === 'arrive') {
-    return copy.arrived;
+    if (phase === 'now') {
+      return language === 'fr' ? 'Votre destination est juste devant.' : 'Your destination is right ahead.';
+    }
+
+    return language === 'fr'
+      ? 'Continuez tout droit jusqu a votre destination'
+      : 'Continue straight to your destination';
   }
 
   const turn = normalizeTurn(step);
@@ -469,27 +612,40 @@ async function fetchPublicFallbackRoute(request: NavigationRouteRequest): Promis
   let destinationLat = request.dest_lat;
   let destinationLng = request.dest_lng;
   let destinationLabel = request.destination ?? null;
+  const publicHeaders = buildPublicRoutingHeaders(request.language);
 
   if ((destinationLat == null || destinationLng == null) && request.destination?.trim()) {
-    const geocodeResponse = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(request.destination.trim())}`
+    const deviceGeocodeMatch = await resolveDestinationWithDeviceGeocoder(
+      request.destination.trim()
     );
-    if (!geocodeResponse.ok) {
-      throw new Error(getNavigationCopy(request.language).routeUnavailable);
-    }
 
-    const geocodePayload = (await geocodeResponse.json()) as Record<string, string>[];
-    const match = geocodePayload[0];
-    if (!match) {
-      throw new Error(getNavigationCopy(request.language).destinationNotFound);
+    if (deviceGeocodeMatch) {
+      destinationLat = deviceGeocodeMatch.latitude;
+      destinationLng = deviceGeocodeMatch.longitude;
+      destinationLabel = deviceGeocodeMatch.destinationLabel;
     }
+    if (destinationLat == null || destinationLng == null) {
+      const geocodePayload = await fetchJsonWithRetry<Record<string, string>[]>(
+        `https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(
+          request.destination.trim()
+        )}`,
+        {
+          headers: publicHeaders,
+          method: 'GET',
+        }
+      );
+      const match = geocodePayload[0];
+      if (!match) {
+        throw new Error(getNavigationCopy(request.language).destinationNotFound);
+      }
 
-    destinationLat = Number.parseFloat(match.lat);
-    destinationLng = Number.parseFloat(match.lon);
-    if (!Number.isFinite(destinationLat) || !Number.isFinite(destinationLng)) {
-      throw new Error(getNavigationCopy(request.language).destinationNotFound);
+      destinationLat = Number.parseFloat(match.lat);
+      destinationLng = Number.parseFloat(match.lon);
+      if (!Number.isFinite(destinationLat) || !Number.isFinite(destinationLng)) {
+        throw new Error(getNavigationCopy(request.language).destinationNotFound);
+      }
+      destinationLabel = match.display_name ?? request.destination;
     }
-    destinationLabel = match.display_name ?? request.destination;
   }
 
   if (destinationLat == null || destinationLng == null) {
@@ -497,14 +653,13 @@ async function fetchPublicFallbackRoute(request: NavigationRouteRequest): Promis
   }
 
   const profile = (request.travel_mode ?? 'walking') === 'walking' ? 'foot' : 'driving';
-  const routeResponse = await fetch(
-    `https://router.project-osrm.org/route/v1/${profile}/${request.origin_lng},${request.origin_lat};${destinationLng},${destinationLat}?steps=true&overview=full&geometries=geojson&annotations=false`
+  const payload = await fetchJsonWithRetry<Record<string, unknown>>(
+    `https://router.project-osrm.org/route/v1/${profile}/${request.origin_lng},${request.origin_lat};${destinationLng},${destinationLat}?steps=true&overview=full&geometries=geojson&annotations=false`,
+    {
+      headers: publicHeaders,
+      method: 'GET',
+    }
   );
-  if (!routeResponse.ok) {
-    throw new Error(getNavigationCopy(request.language).routeUnavailable);
-  }
-
-  const payload = (await routeResponse.json()) as Record<string, unknown>;
   const routes = Array.isArray(payload.routes) ? (payload.routes as Record<string, unknown>[]) : [];
   const route = routes[0];
   const leg = Array.isArray(route?.legs) ? (route.legs as Record<string, unknown>[])[0] : null;
@@ -582,18 +737,29 @@ async function fetchPublicFallbackRoute(request: NavigationRouteRequest): Promis
 
 export async function fetchNavigationRoute(request: NavigationRouteRequest): Promise<NavigationRoute> {
   const origin = { lat: request.origin_lat, lng: request.origin_lng };
+  const requestBody = {
+    ...request,
+    travel_mode: request.travel_mode ?? 'walking',
+  };
+  let backendError: unknown = null;
 
-  try {
-    const payload = await api.post('/navigation/route', {
-      ...request,
-      travel_mode: request.travel_mode ?? 'walking',
-    });
-    return sanitizeNavigationRoute(payload, origin);
-  } catch (error) {
-    const fallbackRoute = await fetchPublicFallbackRoute(request).catch(() => null);
-    if (fallbackRoute) {
-      return fallbackRoute;
+  for (let attempt = 0; attempt < BACKEND_ROUTE_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      const payload = await api.post('/navigation/route', requestBody);
+      return sanitizeNavigationRoute(payload, origin);
+    } catch (error) {
+      backendError = error;
+      if (!isRetriableRouteError(error) || attempt >= BACKEND_ROUTE_RETRY_ATTEMPTS - 1) {
+        break;
+      }
+      await delay(BACKEND_ROUTE_RETRY_DELAY_MS * (attempt + 1));
     }
-    throw error;
   }
+
+  const fallbackRoute = await fetchPublicFallbackRoute(request).catch(() => null);
+  if (fallbackRoute) {
+    return fallbackRoute;
+  }
+
+  throw backendError instanceof Error ? backendError : new Error(getNavigationCopy(request.language).routeUnavailable);
 }

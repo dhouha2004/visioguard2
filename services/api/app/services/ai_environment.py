@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -42,6 +43,7 @@ ENVIRONMENT_ANALYSIS_CONFIG: dict[EnvironmentAnalysisMode, dict[str, Any]] = {
         "local_max_side": 640,
         "models": ("gemini-2.5-flash-lite",),
         "timeout_seconds": 1.8,
+        "safe_local_hold_seconds": 0.65,
     },
 }
 
@@ -1229,6 +1231,59 @@ async def _build_local_fallback(
     }
 
 
+async def _try_gemini_environment_analysis(
+    image_bytes: bytes,
+    *,
+    language: EnvironmentLanguage,
+    user_profile: EnvironmentProfile,
+    analysis_mode: EnvironmentAnalysisMode,
+    mode_config: dict[str, Any],
+) -> dict[str, Any] | None:
+    for attempt, model_name in enumerate(mode_config["models"]):
+        try:
+            payload = await asyncio.wait_for(
+                _generate_environment_payload(
+                    image_bytes,
+                    language=language,
+                    user_profile=user_profile,
+                    attempt=attempt,
+                    model_name=model_name,
+                ),
+                timeout=mode_config["timeout_seconds"],
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Gemini environment analysis timed out. model=%s timeout=%.1fs mode=%s",
+                model_name,
+                mode_config["timeout_seconds"],
+                analysis_mode,
+            )
+            payload = None
+
+        normalized_payload = _normalize_environment_payload(payload)
+        if normalized_payload is not None:
+            return normalized_payload
+
+    return None
+
+
+async def _cancel_background_task(task: asyncio.Task[Any] | None) -> None:
+    if task is None or task.done():
+        return
+
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+def _should_wait_for_gemini_after_local_result(result: dict[str, Any] | None) -> bool:
+    if not isinstance(result, dict):
+        return False
+
+    local_risk = _normalize_risk_level(result.get("risk_level"))
+    return _risk_rank(local_risk) <= _risk_rank("low")
+
+
 class EnvironmentAnalysisService:
     async def analyze_environment(
         self,
@@ -1241,43 +1296,105 @@ class EnvironmentAnalysisService:
         normalized_profile = _normalize_profile(user_profile)
         normalized_mode = _normalize_analysis_mode(analysis_mode)
         mode_config = ENVIRONMENT_ANALYSIS_CONFIG[normalized_mode]
-        prepared_image_bytes = _prepare_image_for_gemini(
-            image,
-            max_side=mode_config["gemini_max_side"],
-            quality=mode_config["gemini_quality"],
-        )
-        local_fallback_image = _prepare_image_copy(
-            image,
-            max_side=mode_config["local_max_side"],
-        )
+        gemini_available = _is_gemini_available()
+        prepared_image_bytes: bytes | None = None
+        local_fallback_image: Image.Image | None = None
 
-        if _is_gemini_available():
-            for attempt, model_name in enumerate(mode_config["models"]):
+        if gemini_available:
+            prepared_image_bytes = _prepare_image_for_gemini(
+                image,
+                max_side=mode_config["gemini_max_side"],
+                quality=mode_config["gemini_quality"],
+            )
+
+        if normalized_mode == "realtime":
+            local_fallback_image = _prepare_image_copy(
+                image,
+                max_side=mode_config["local_max_side"],
+            )
+
+        if gemini_available and prepared_image_bytes is not None:
+            if normalized_mode == "realtime" and local_fallback_image is not None:
+                # In realtime mode, let the local detectors win instead of waiting for a remote timeout.
+                gemini_task = asyncio.create_task(
+                    _try_gemini_environment_analysis(
+                        prepared_image_bytes,
+                        language=normalized_language,
+                        user_profile=normalized_profile,
+                        analysis_mode=normalized_mode,
+                        mode_config=mode_config,
+                    )
+                )
+                local_task = asyncio.create_task(
+                    _build_local_fallback(local_fallback_image, language=normalized_language)
+                )
+
                 try:
-                    payload = await asyncio.wait_for(
-                        _generate_environment_payload(
-                            prepared_image_bytes,
-                            language=normalized_language,
-                            user_profile=normalized_profile,
-                            attempt=attempt,
-                            model_name=model_name,
-                        ),
-                        timeout=mode_config["timeout_seconds"],
+                    done, _ = await asyncio.wait(
+                        {gemini_task, local_task},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                except asyncio.TimeoutError:
-                    logger.warning(
-                        "Gemini environment analysis timed out. model=%s timeout=%.1fs mode=%s",
-                        model_name,
-                        mode_config["timeout_seconds"],
-                        normalized_mode,
-                    )
-                    payload = None
+                    if gemini_task in done:
+                        gemini_result = gemini_task.result()
+                        if gemini_result is not None:
+                            logger.info(
+                                "Realtime environment analysis returned Gemini result before local fallback."
+                            )
+                            return gemini_result
 
-                normalized_payload = _normalize_environment_payload(payload)
-                if normalized_payload is not None:
-                    return normalized_payload
+                        logger.info(
+                            "Realtime Gemini analysis finished without a usable payload; returning local fallback."
+                        )
+                        return await local_task
+
+                    if local_task in done:
+                        local_result = local_task.result()
+                        if _should_wait_for_gemini_after_local_result(local_result):
+                            try:
+                                gemini_result = await asyncio.wait_for(
+                                    gemini_task,
+                                    timeout=mode_config["safe_local_hold_seconds"],
+                                )
+                            except asyncio.TimeoutError:
+                                gemini_result = None
+
+                            if gemini_result is not None:
+                                logger.info(
+                                    "Realtime environment analysis preferred Gemini after a short hold over a low-risk local fallback."
+                                )
+                                return gemini_result
+
+                        logger.info(
+                            "Realtime environment analysis returned local fallback before Gemini completed."
+                        )
+                        return local_result
+
+                    if gemini_task.done():
+                        gemini_result = gemini_task.result()
+                        if gemini_result is not None:
+                            return gemini_result
+
+                    return await local_task
+                finally:
+                    await _cancel_background_task(gemini_task)
+                    await _cancel_background_task(local_task)
+
+            gemini_result = await _try_gemini_environment_analysis(
+                prepared_image_bytes,
+                language=normalized_language,
+                user_profile=normalized_profile,
+                analysis_mode=normalized_mode,
+                mode_config=mode_config,
+            )
+            if gemini_result is not None:
+                return gemini_result
 
         logger.info("Falling back to local environment analysis. mode=%s", normalized_mode)
+        if local_fallback_image is None:
+            local_fallback_image = _prepare_image_copy(
+                image,
+                max_side=mode_config["local_max_side"],
+            )
         return await _build_local_fallback(local_fallback_image, language=normalized_language)
 
 

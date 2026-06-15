@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import math
@@ -42,6 +43,9 @@ DEFAULT_OSRM_BASE = "https://router.project-osrm.org"
 NOMINATIM_BASE = "https://nominatim.openstreetmap.org"
 MAPBOX_DIRECTIONS_BASE = "https://api.mapbox.com/directions/v5/mapbox"
 MAPBOX_GEOCODING_BASE = "https://api.mapbox.com/search/geocode/v6/forward"
+ROUTE_PROVIDER_RETRY_ATTEMPTS = 2
+ROUTE_PROVIDER_RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
+ROUTE_PROVIDER_RETRY_DELAY_SECONDS = 0.35
 
 
 class RouteProviderError(RuntimeError):
@@ -161,6 +165,61 @@ def _build_navigation_alert_body(message: str) -> str:
 def _normalize_base_url(value: str | None, fallback: str) -> str:
     normalized = (value or "").strip().rstrip("/")
     return normalized or fallback
+
+
+async def _get_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    provider: str,
+    action: str,
+    params: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    last_error: Exception | None = None
+
+    for attempt in range(ROUTE_PROVIDER_RETRY_ATTEMPTS):
+        try:
+            response = await client.get(url, params=params, headers=headers)
+            response.raise_for_status()
+            return response
+        except httpx.TimeoutException as error:
+            last_error = error
+            logger.warning(
+                "Navigation provider request timed out. provider=%s action=%s attempt=%s",
+                provider,
+                action,
+                attempt + 1,
+            )
+        except httpx.HTTPStatusError as error:
+            last_error = error
+            status_code = error.response.status_code
+            logger.warning(
+                "Navigation provider HTTP status. provider=%s action=%s attempt=%s status=%s",
+                provider,
+                action,
+                attempt + 1,
+                status_code,
+            )
+            if status_code not in ROUTE_PROVIDER_RETRYABLE_STATUS_CODES:
+                raise
+        except httpx.HTTPError as error:
+            last_error = error
+            logger.warning(
+                "Navigation provider request failed. provider=%s action=%s attempt=%s detail=%s",
+                provider,
+                action,
+                attempt + 1,
+                error,
+            )
+
+        if attempt < ROUTE_PROVIDER_RETRY_ATTEMPTS - 1:
+            await asyncio.sleep(ROUTE_PROVIDER_RETRY_DELAY_SECONDS * (attempt + 1))
+
+    if last_error is not None:
+        raise last_error
+
+    raise RouteProviderError(provider, f"{action} failed")
 
 
 def _bearing(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -414,12 +473,14 @@ def _build_guidance_steps(
 async def _geocode_with_nominatim(
     client: httpx.AsyncClient, destination: str
 ) -> tuple[float, float, str]:
-    response = await client.get(
+    response = await _get_with_retry(
+        client,
         f"{NOMINATIM_BASE}/search",
+        provider="osrm",
+        action="geocode",
         params={"format": "json", "q": destination, "limit": 1},
         headers={"User-Agent": "VisioGuard/1.0"},
     )
-    response.raise_for_status()
     results = response.json()
     if not results:
         raise RouteProviderError("osrm", "Destination not found", not_found=True)
@@ -437,8 +498,11 @@ async def _geocode_with_mapbox(
     client: httpx.AsyncClient, destination: str, language: str
 ) -> tuple[float, float, str]:
     settings = get_settings()
-    response = await client.get(
+    response = await _get_with_retry(
+        client,
         MAPBOX_GEOCODING_BASE,
+        provider="mapbox",
+        action="geocode",
         params={
             "q": destination,
             "language": language,
@@ -446,7 +510,6 @@ async def _geocode_with_mapbox(
             "access_token": settings.MAPBOX_ACCESS_TOKEN,
         },
     )
-    response.raise_for_status()
     data = response.json()
     features = data.get("features") or []
     if not features:
@@ -510,8 +573,11 @@ async def _fetch_mapbox_route(client: httpx.AsyncClient, body: RouteRequest) -> 
     )
     profile = "walking" if travel_mode == "walking" else "driving"
 
-    response = await client.get(
+    response = await _get_with_retry(
+        client,
         f"{MAPBOX_DIRECTIONS_BASE}/{profile}/{body.origin_lng},{body.origin_lat};{dest_lng},{dest_lat}",
+        provider="mapbox",
+        action="route",
         params={
             "steps": "true",
             "overview": "full",
@@ -520,7 +586,6 @@ async def _fetch_mapbox_route(client: httpx.AsyncClient, body: RouteRequest) -> 
             "access_token": settings.MAPBOX_ACCESS_TOKEN,
         },
     )
-    response.raise_for_status()
     data = response.json()
     routes = data.get("routes") or []
     if not routes:
@@ -571,8 +636,11 @@ async def _fetch_osrm_route(client: httpx.AsyncClient, body: RouteRequest) -> Ro
     profile = "foot" if travel_mode == "walking" else "driving"
     osrm_base_url = _normalize_base_url(get_settings().NAVIGATION_OSRM_BASE_URL, DEFAULT_OSRM_BASE)
 
-    response = await client.get(
+    response = await _get_with_retry(
+        client,
         f"{osrm_base_url}/route/v1/{profile}/{body.origin_lng},{body.origin_lat};{dest_lng},{dest_lat}",
+        provider="osrm",
+        action="route",
         params={
             "steps": "true",
             "overview": "full",
@@ -580,7 +648,6 @@ async def _fetch_osrm_route(client: httpx.AsyncClient, body: RouteRequest) -> Ro
             "geometries": "geojson",
         },
     )
-    response.raise_for_status()
     data = response.json()
     if data.get("code") not in {None, "Ok"}:
         raise RouteProviderError("osrm", str(data.get("message") or "OSRM routing failed"))
